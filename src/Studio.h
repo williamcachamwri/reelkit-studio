@@ -33,6 +33,7 @@ void RSPresent(UIViewController *vc);
 void RSSet(NSString *key, NSNumber *value);
 void RSInstallLinks(void);
 void RSInstallSettings(void);
+void RSInstallQuicksnap(void);
 void RSVideoAppearance(id playback);
 UIColor *RSFBSurface(void);
 UIColor *RSFBText(void);
