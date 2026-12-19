@@ -477,7 +477,10 @@ static __attribute__((ns_returns_retained)) id dmInlineInit590(
     id out = oldInlineInit590 ? ((RSDMInit590Fn)oldInlineInit590)(self, cmd, session, videoID, mfcID, durMs, isHDR) : nil;
     if (out) {
         registerInlineManager(out, videoID);
-        if (RSOn(@"danmaku")) requestInlineOnce(out);
+        if (RSOn(@"danmaku")) {
+            __weak id weakMgr = out;
+            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr); });
+        }
     }
     return out;
 }
@@ -486,7 +489,10 @@ static __attribute__((ns_returns_retained)) id dmInlineInit579(
     id out = oldInlineInit579 ? ((RSDMInit579Fn)oldInlineInit579)(self, cmd, session, videoID, durMs, isHDR, isXAR, fetchPic) : nil;
     if (out) {
         registerInlineManager(out, videoID);
-        if (RSOn(@"danmaku")) requestInlineOnce(out);
+        if (RSOn(@"danmaku")) {
+            __weak id weakMgr = out;
+            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr); });
+        }
     }
     return out;
 }
