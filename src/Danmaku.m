@@ -1,13 +1,13 @@
 // Real-comment Danmaku (bullet chat) overlay for Facebook Reels 579.0.0 and 590.1.0.
 #import "Studio.h"
 #import "DanmakuRules.h"
-#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 
 static const NSUInteger kMaxCachedReels = 40;
 static const NSUInteger kMaxCommentsPerReel = 80;
+static const NSUInteger kMaxOwnedManagers = 8;
 enum { kMaxLanes = 16 };
 
 static char overlayKey;
@@ -15,6 +15,11 @@ static char requestedKey;
 static os_unfair_lock storeLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *commentStore;
 static NSMutableArray<NSString *> *storeLRU;
+static NSMutableDictionary<NSString *, NSDictionary *> *sessionStore;
+static NSMutableDictionary<NSString *, id> *ownedManagers;
+static NSMutableArray<NSString *> *ownedManagerLRU;
+static NSMutableSet<NSString *> *attemptedVideos;
+static NSMutableSet<NSString *> *inflightVideos;
 static NSMapTable<NSString *, id> *inlineManagers;
 static NSHashTable<UIViewController *> *attachedVCs;
 static NSString *activeVideoID;
@@ -23,6 +28,13 @@ static IMP oldInlineInit590, oldInlineInit579, oldInlineCandidates, oldInlinePre
 static IMP oldRespInit579;
 static IMP oldStreamInitLoad, oldStreamLive, oldStreamPosted;
 static IMP oldAnnInitLoad, oldAnnLive, oldAnnPosted;
+
+typedef __attribute__((ns_returns_retained)) id (*RSDMInit590Fn)(
+    __attribute__((ns_consumed)) id, SEL, id, id, id, double, BOOL);
+typedef __attribute__((ns_returns_retained)) id (*RSDMInit579Fn)(
+    __attribute__((ns_consumed)) id, SEL, id, id, double, BOOL, BOOL, BOOL);
+typedef __attribute__((ns_returns_retained)) id (*RSDMResp579Fn)(
+    __attribute__((ns_consumed)) id, SEL, id, id, id, id);
 
 static id dmObj(id o, const char *name) {
     return RKMatch(o, name, "@16@0:8") ? ((id(*)(id, SEL))objc_msgSend)(o, sel_registerName(name)) : nil;
@@ -64,6 +76,11 @@ static void ensureStores(void) {
     dispatch_once(&once, ^{
         commentStore = [NSMutableDictionary dictionary];
         storeLRU = [NSMutableArray array];
+        sessionStore = [NSMutableDictionary dictionary];
+        ownedManagers = [NSMutableDictionary dictionary];
+        ownedManagerLRU = [NSMutableArray array];
+        attemptedVideos = [NSMutableSet set];
+        inflightVideos = [NSMutableSet set];
         inlineManagers = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory
                                                valueOptions:NSPointerFunctionsWeakMemory];
         attachedVCs = NSHashTable.weakObjectsHashTable;
@@ -113,12 +130,17 @@ static void recordComment(NSString *videoID, NSString *commentID, NSString *auth
         NSString *evict = storeLRU.firstObject;
         [storeLRU removeObjectAtIndex:0];
         [commentStore removeObjectForKey:evict];
+        [sessionStore removeObjectForKey:evict];
     }
     os_unfair_lock_unlock(&storeLock);
 
     if (isMine) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [NSNotificationCenter.defaultCenter postNotificationName:@"RSDanmakuBurst" object:vid userInfo:entry];
+        });
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:@"RSDanmakuNewData" object:vid];
         });
     }
 }
@@ -139,16 +161,6 @@ static void registerInlineManager(id mgr, NSString *videoID) {
     [inlineManagers setObject:mgr forKey:vid];
     os_unfair_lock_unlock(&storeLock);
 }
-static void requestInlineOnce(id mgr) {
-    if (!mgr || !RSOn(@"danmaku")) return;
-    if (objc_getAssociatedObject(mgr, &requestedKey)) return;
-    if (!RKMatch(mgr, "_requestInlineComment", "v16@0:8")) return;
-    objc_setAssociatedObject(mgr, &requestedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    @try {
-        ((void(*)(id, SEL))objc_msgSend)(mgr, sel_registerName("_requestInlineComment"));
-    } @catch (NSException *exc) {
-    }
-}
 static void ingestInlineResponse(id resp, NSString *videoID) {
     if (!resp) return;
     NSString *cid = dmObj(resp, "commentId");
@@ -156,6 +168,128 @@ static void ingestInlineResponse(id resp, NSString *videoID) {
     NSString *author = dmObj(resp, "author");
     recordComment(videoID, cid, author, text, NO);
 }
+static void requestInlineOnce(id mgr, NSString *videoID) {
+    if (!mgr || !RSOn(@"danmaku")) return;
+    if (objc_getAssociatedObject(mgr, &requestedKey)) return;
+    SEL sel = NULL;
+    if (RKMatch(mgr, "_requestInlineCommentForFB", "v16@0:8")) {
+        sel = sel_registerName("_requestInlineCommentForFB");
+    } else if (RKMatch(mgr, "_requestInlineComment", "v16@0:8")) {
+        sel = sel_registerName("_requestInlineComment");
+    }
+    if (!sel) return;
+    objc_setAssociatedObject(mgr, &requestedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (videoID.length) {
+        os_unfair_lock_lock(&storeLock);
+        [inflightVideos addObject:videoID];
+        os_unfair_lock_unlock(&storeLock);
+    }
+    @try {
+        ((void(*)(id, SEL))objc_msgSend)(mgr, sel);
+    } @catch (NSException *exc) {
+        if (videoID.length) {
+            os_unfair_lock_lock(&storeLock);
+            [inflightVideos removeObject:videoID];
+            os_unfair_lock_unlock(&storeLock);
+        }
+    }
+}
+
+@interface RSDanmakuInlineDelegate : NSObject
+@property(nonatomic, copy) NSString *videoID;
+@property(nonatomic, weak) id manager;
+- (void)shortsInlineCommentsManagerRequestDidComplete:(BOOL)success inlineCommentText:(NSAttributedString *)text;
+- (void)shortsInlineCommentsManagerShouldHideComment;
+@end
+@implementation RSDanmakuInlineDelegate
+- (void)shortsInlineCommentsManagerRequestDidComplete:(BOOL)success inlineCommentText:(NSAttributedString *)text {
+    NSString *vid = self.videoID;
+    os_unfair_lock_lock(&storeLock);
+    if (vid.length) [inflightVideos removeObject:vid];
+    os_unfair_lock_unlock(&storeLock);
+
+    id mgr = self.manager;
+    if (mgr) {
+        id wheel = dmObj(mgr, "commentWheelResponses");
+        if ([wheel isKindOfClass:NSArray.class]) {
+            for (id resp in (NSArray *)wheel) ingestInlineResponse(resp, vid);
+        }
+        ingestInlineResponse(dmObj(mgr, "response"), vid);
+    }
+    if (success && text.length) {
+        NSString *raw = [text isKindOfClass:NSAttributedString.class] ? text.string : (NSString *)text;
+        recordComment(vid, nil, nil, raw, NO);
+    }
+}
+- (void)shortsInlineCommentsManagerShouldHideComment {
+}
+@end
+
+static char delegateKey;
+static void fetchCommentsForVideoWithSession(NSString *vid) {
+    if (!NSThread.isMainThread || !RSOn(@"danmaku") || !vid.length) return;
+    ensureStores();
+    os_unfair_lock_lock(&storeLock);
+    BOOL hasExisting = commentStore[vid].count > 0;
+    BOOL tried = [attemptedVideos containsObject:vid];
+    id existingMgr = [inlineManagers objectForKey:vid];
+    NSDictionary *sessInfo = sessionStore[vid];
+    os_unfair_lock_unlock(&storeLock);
+
+    if (hasExisting) return;
+    if (existingMgr) {
+        requestInlineOnce(existingMgr, vid);
+        return;
+    }
+    if (tried || !sessInfo) return;
+    id session = sessInfo[@"session"];
+    if (!session) return;
+    Class mgrCls = objc_getClass("FBShortsInlineCommentsManager");
+    if (!mgrCls) return;
+
+    os_unfair_lock_lock(&storeLock);
+    [attemptedVideos addObject:vid];
+    os_unfair_lock_unlock(&storeLock);
+
+    double durMs = [sessInfo[@"durMs"] doubleValue];
+    if (!isfinite(durMs) || durMs <= 0.0) durMs = 15000.0;
+    NSString *storyID = sessInfo[@"storyID"];
+
+    @try {
+        id mgr = nil;
+        SEL init590 = sel_registerName("initWithSession:videoID:mfcStoryID:videoDurationInMs:isHDR:");
+        SEL init579 = sel_registerName("initWithSession:videoID:videoDurationInMs:isHDR:isXAR:shouldFetchXARProfilePicture:");
+        if (oldInlineInit590) {
+            mgr = ((RSDMInit590Fn)oldInlineInit590)(
+                [mgrCls alloc], init590, session, vid, storyID, durMs, NO);
+        } else if (oldInlineInit579) {
+            mgr = ((RSDMInit579Fn)oldInlineInit579)(
+                [mgrCls alloc], init579, session, vid, durMs, NO, NO, NO);
+        }
+        if (!mgr) return;
+        RSDanmakuInlineDelegate *del = [RSDanmakuInlineDelegate new];
+        del.videoID = vid;
+        del.manager = mgr;
+        objc_setAssociatedObject(mgr, &delegateKey, del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (RKMatch(mgr, "setDelegate:", "v24@0:8@16")) {
+            ((void(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("setDelegate:"), del);
+        }
+        os_unfair_lock_lock(&storeLock);
+        ownedManagers[vid] = mgr;
+        [ownedManagerLRU removeObject:vid];
+        [ownedManagerLRU addObject:vid];
+        while (ownedManagerLRU.count > kMaxOwnedManagers) {
+            NSString *evict = ownedManagerLRU.firstObject;
+            [ownedManagerLRU removeObjectAtIndex:0];
+            [ownedManagers removeObjectForKey:evict];
+        }
+        [inlineManagers setObject:mgr forKey:vid];
+        os_unfair_lock_unlock(&storeLock);
+        requestInlineOnce(mgr, vid);
+    } @catch (NSException *exc) {
+    }
+}
+
 static void ingestGenericComment(id obj, NSString *videoID, BOOL isMine) {
     if (!obj) return;
     @try {
@@ -189,13 +323,14 @@ static NSString *videoIDForCommentStream(id streamVC) {
 }
 
 @interface RSDanmakuBullet : NSObject
-@property(nonatomic, strong) CATextLayer *layer;
+@property(nonatomic, strong) UILabel *label;
 @property(nonatomic) double expiresAt;
 @end
 @implementation RSDanmakuBullet
 @end
 
 @interface RSDanmakuOverlayView : UIView
+@property(nonatomic, weak) UIViewController *ownerVC;
 @property(nonatomic, copy) NSString *videoID;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) NSMutableArray<RSDanmakuBullet *> *bullets;
@@ -220,6 +355,8 @@ static NSString *videoIDForCommentStream(id streamVC) {
         [self resetLanes];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onBurst:)
                                                    name:@"RSDanmakuBurst" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onNewData:)
+                                                   name:@"RSDanmakuNewData" object:nil];
     }
     return self;
 }
@@ -233,13 +370,26 @@ static NSString *videoIDForCommentStream(id streamVC) {
         _laneEndAt[i] = 0.0;
     }
 }
+- (void)ensureZOrder {
+    UIView *parent = self.superview;
+    if (!parent) return;
+    [parent bringSubviewToFront:self];
+    if (self.ownerVC) RSBringOverlayButtonsToFront(self.ownerVC);
+}
 - (void)onBurst:(NSNotification *)note {
     if (!RSOn(@"danmaku") || self.paused || !self.window) return;
     NSString *vid = note.object;
     if (!vid.length || ![vid isEqual:self.videoID]) return;
     if ([note.userInfo isKindOfClass:NSDictionary.class]) {
+        [self ensureZOrder];
         [self launchEntry:note.userInfo force:YES];
     }
+}
+- (void)onNewData:(NSNotification *)note {
+    if (!RSOn(@"danmaku") || self.paused || !self.window) return;
+    NSString *vid = note.object;
+    if (!vid.length || ![vid isEqual:self.videoID]) return;
+    if (self.bullets.count < 3) [self tick];
 }
 - (void)start {
     self.paused = NO;
@@ -248,6 +398,7 @@ static NSString *videoIDForCommentStream(id streamVC) {
         [self stopAndClear:YES];
         return;
     }
+    [self ensureZOrder];
     if (!self.timer) {
         __weak typeof(self) weak = self;
         self.timer = [NSTimer scheduledTimerWithTimeInterval:0.48 repeats:YES block:^(NSTimer *t) {
@@ -263,8 +414,8 @@ static NSString *videoIDForCommentStream(id streamVC) {
     self.timer = nil;
     if (clear) {
         for (RSDanmakuBullet *b in self.bullets) {
-            [b.layer removeAllAnimations];
-            [b.layer removeFromSuperlayer];
+            [b.label.layer removeAllAnimations];
+            [b.label removeFromSuperview];
         }
         [self.bullets removeAllObjects];
         [self resetLanes];
@@ -280,7 +431,7 @@ static NSString *videoIDForCommentStream(id streamVC) {
     }
     double opacity = rsDanmakuClampOpacity(RSNumber(@"danmakuOpacity"));
     for (RSDanmakuBullet *b in self.bullets) {
-        b.layer.opacity = (float)opacity;
+        b.label.alpha = opacity;
     }
     [self start];
 }
@@ -289,7 +440,7 @@ static NSString *videoIDForCommentStream(id streamVC) {
     for (NSUInteger i = 0; i < self.bullets.count; i++) {
         RSDanmakuBullet *b = self.bullets[i];
         if (now >= b.expiresAt) {
-            [b.layer removeFromSuperlayer];
+            [b.label removeFromSuperview];
             if (!drop) drop = [NSMutableIndexSet indexSet];
             [drop addIndex:i];
         }
@@ -303,8 +454,8 @@ static NSString *videoIDForCommentStream(id streamVC) {
     if (!self.videoID.length || self.bounds.size.width < 120 || self.bounds.size.height < 180) return;
     NSArray<NSDictionary *> *pool = commentsForVideo(self.videoID);
     if (!pool.count) return;
-    // Keep at most 18 concurrent bullets on screen so Reels stay readable.
     if (self.bullets.count >= 18) return;
+    [self ensureZOrder];
     NSUInteger idx = self.cursor % pool.count;
     self.cursor = (self.cursor + 1) % pool.count;
     [self launchEntry:pool[idx] force:NO];
@@ -322,14 +473,24 @@ static NSString *videoIDForCommentStream(id streamVC) {
     double speedMult = rsDanmakuClampSpeed(RSNumber(@"danmakuSpeed"));
     int region = (int)llround(RSNumber(@"danmakuRegion"));
 
-    UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
-    CGSize measured = [display sizeWithAttributes:@{NSFontAttributeName: font}];
-    CGFloat padX = isMine ? 14.0 : 4.0;
+    UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightBold];
+    UIColor *fg = isMine
+        ? [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:1.0]
+        : UIColor.whiteColor;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: fg,
+        NSStrokeColorAttributeName: [UIColor colorWithWhite:0.0 alpha:0.88],
+        NSStrokeWidthAttributeName: @(-2.6)
+    };
+    NSAttributedString *attrText = [[NSAttributedString alloc] initWithString:display attributes:attrs];
+    CGSize measured = [attrText size];
+    CGFloat padX = isMine ? 16.0 : 8.0;
     CGFloat textW = ceil(measured.width) + padX;
     CGFloat textH = ceil(measured.height) + 6.0;
     CGFloat lineH = textH + 7.0;
 
-    CGFloat topInset = self.safeAreaInsets.top + 52.0;
+    CGFloat topInset = self.safeAreaInsets.top + 54.0;
     CGFloat availH = MAX(lineH, (self.bounds.size.height - topInset) * rsDanmakuRegionRatio(region));
     int lanes = rsDanmakuLaneCount(availH, lineH, kMaxLanes);
     if (lanes <= 0) return;
@@ -346,46 +507,38 @@ static NSString *videoIDForCommentStream(id streamVC) {
     _laneClearAt[lane] = rsDanmakuClearTime(now, screenW, textW, duration, 32.0);
     _laneEndAt[lane] = now + duration;
 
-    CATextLayer *tl = [CATextLayer layer];
-    tl.string = display;
-    tl.font = (__bridge CFTypeRef)font;
-    tl.fontSize = fontSize;
-    tl.foregroundColor = isMine
-        ? [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:1.0].CGColor
-        : UIColor.whiteColor.CGColor;
-    tl.alignmentMode = kCAAlignmentCenter;
-    tl.contentsScale = UIScreen.mainScreen.scale;
-    tl.opacity = (float)opacity;
-    tl.shadowColor = UIColor.blackColor.CGColor;
-    tl.shadowOpacity = 0.88f;
-    tl.shadowOffset = CGSizeMake(0.0, 1.0);
-    tl.shadowRadius = 1.6;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(screenW + 8.0, topInset + lane * lineH, textW, textH)];
+    label.attributedText = attrText;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.alpha = opacity;
+    label.userInteractionEnabled = NO;
+    label.layer.shadowColor = UIColor.blackColor.CGColor;
+    label.layer.shadowOpacity = 0.78f;
+    label.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+    label.layer.shadowRadius = 1.5;
     if (isMine) {
-        tl.borderColor = [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:0.85].CGColor;
-        tl.borderWidth = 1.0;
-        tl.cornerRadius = textH * 0.5;
-        tl.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35].CGColor;
+        label.layer.borderColor = [UIColor colorWithRed:1.0 green:0.92 blue:0.45 alpha:0.9].CGColor;
+        label.layer.borderWidth = 1.0;
+        label.layer.cornerRadius = textH * 0.5;
+        label.layer.masksToBounds = YES;
+        label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
     }
+    [self addSubview:label];
 
-    CGFloat y = topInset + lane * lineH + textH * 0.5;
-    CGFloat startX = screenW + textW * 0.5 + 8.0;
-    CGFloat endX = -textW * 0.5 - 8.0;
-    tl.bounds = CGRectMake(0.0, 0.0, textW, textH);
-    tl.position = CGPointMake(endX, y);
-    [self.layer addSublayer:tl];
-
-    CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"position.x"];
-    anim.fromValue = @(startX);
-    anim.toValue = @(endX);
-    anim.duration = duration;
-    anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-    anim.fillMode = kCAFillModeForwards;
-    anim.removedOnCompletion = YES;
-    [tl addAnimation:anim forKey:@"dmScroll"];
+    CGFloat endX = -textW - 12.0;
+    [UIView animateWithDuration:duration delay:0.0
+                        options:UIViewAnimationOptionCurveLinear | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        CGRect f = label.frame;
+        f.origin.x = endX;
+        label.frame = f;
+    } completion:^(BOOL finished) {
+        [label removeFromSuperview];
+    }];
 
     RSDanmakuBullet *bullet = [RSDanmakuBullet new];
-    bullet.layer = tl;
-    bullet.expiresAt = now + duration + 0.12;
+    bullet.label = label;
+    bullet.expiresAt = now + duration + 0.15;
     [self.bullets addObject:bullet];
 }
 @end
@@ -396,6 +549,7 @@ static RSDanmakuOverlayView *overlayForVC(UIViewController *vc, BOOL create) {
     if (!ov && create) {
         UIView *host = vc.viewIfLoaded;
         ov = [[RSDanmakuOverlayView alloc] initWithFrame:host.bounds];
+        ov.ownerVC = vc;
         ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [host addSubview:ov];
         objc_setAssociatedObject(vc, &overlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -418,6 +572,22 @@ void RSDanmakuDetach(UIViewController *vc) {
     RSDanmakuOverlayView *ov = objc_getAssociatedObject(vc, &overlayKey);
     if (ov) [ov stopAndClear:YES];
 }
+void RSDanmakuRegisterSession(id session, NSString *videoID, double durationSeconds, NSString *storyID) {
+    NSString *vid = dmVideoID(videoID);
+    if (!session || !vid.length) return;
+    ensureStores();
+    NSMutableDictionary *info = [@{@"session": session} mutableCopy];
+    if (isfinite(durationSeconds) && durationSeconds > 0.0) info[@"durMs"] = @(durationSeconds * 1000.0);
+    if ([storyID isKindOfClass:NSString.class] && storyID.length) info[@"storyID"] = storyID;
+    os_unfair_lock_lock(&storeLock);
+    sessionStore[vid] = info;
+    os_unfair_lock_unlock(&storeLock);
+    if (RSOn(@"danmaku")) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            fetchCommentsForVideoWithSession(vid);
+        });
+    }
+}
 void RSDanmakuSetVideo(UIViewController *vc, NSString *videoID) {
     if (!NSThread.isMainThread || !vc) return;
     NSString *vid = dmVideoID(videoID);
@@ -425,9 +595,8 @@ void RSDanmakuSetVideo(UIViewController *vc, NSString *videoID) {
     ensureStores();
     os_unfair_lock_lock(&storeLock);
     activeVideoID = vid;
-    id mgr = [inlineManagers objectForKey:vid];
     os_unfair_lock_unlock(&storeLock);
-    if (mgr && RSOn(@"danmaku")) requestInlineOnce(mgr);
+    if (RSOn(@"danmaku")) fetchCommentsForVideoWithSession(vid);
 
     RSDanmakuOverlayView *ov = overlayForVC(vc, RSOn(@"danmaku"));
     if (!ov) return;
@@ -457,20 +626,21 @@ NSUInteger RSDanmakuCountForCurrent(void) {
     os_unfair_lock_unlock(&storeLock);
     return vid.length ? commentsForVideo(vid).count : 0;
 }
+BOOL RSDanmakuIsFetchingCurrent(void) {
+    ensureStores();
+    os_unfair_lock_lock(&storeLock);
+    BOOL fetching = activeVideoID.length && [inflightVideos containsObject:activeVideoID];
+    os_unfair_lock_unlock(&storeLock);
+    return fetching;
+}
 void RSDanmakuTriggerFetchForCurrent(void) {
     os_unfair_lock_lock(&storeLock);
     NSString *vid = activeVideoID;
-    id mgr = vid.length ? [inlineManagers objectForKey:vid] : nil;
     os_unfair_lock_unlock(&storeLock);
-    if (mgr) requestInlineOnce(mgr);
+    if (!vid.length) return;
+    if (NSThread.isMainThread) fetchCommentsForVideoWithSession(vid);
+    else dispatch_async(dispatch_get_main_queue(), ^{ fetchCommentsForVideoWithSession(vid); });
 }
-
-typedef __attribute__((ns_returns_retained)) id (*RSDMInit590Fn)(
-    __attribute__((ns_consumed)) id, SEL, id, id, id, double, BOOL);
-typedef __attribute__((ns_returns_retained)) id (*RSDMInit579Fn)(
-    __attribute__((ns_consumed)) id, SEL, id, id, double, BOOL, BOOL, BOOL);
-typedef __attribute__((ns_returns_retained)) id (*RSDMResp579Fn)(
-    __attribute__((ns_consumed)) id, SEL, id, id, id, id);
 
 static __attribute__((ns_returns_retained)) id dmInlineInit590(
     __attribute__((ns_consumed)) id self, SEL cmd, id session, id videoID, id mfcID, double durMs, BOOL isHDR) {
@@ -479,7 +649,8 @@ static __attribute__((ns_returns_retained)) id dmInlineInit590(
         registerInlineManager(out, videoID);
         if (RSOn(@"danmaku")) {
             __weak id weakMgr = out;
-            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr); });
+            NSString *vidCopy = [videoID isKindOfClass:NSString.class] ? [videoID copy] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr, vidCopy); });
         }
     }
     return out;
@@ -491,7 +662,8 @@ static __attribute__((ns_returns_retained)) id dmInlineInit579(
         registerInlineManager(out, videoID);
         if (RSOn(@"danmaku")) {
             __weak id weakMgr = out;
-            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr); });
+            NSString *vidCopy = [videoID isKindOfClass:NSString.class] ? [videoID copy] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{ requestInlineOnce(weakMgr, vidCopy); });
         }
     }
     return out;
@@ -499,6 +671,11 @@ static __attribute__((ns_returns_retained)) id dmInlineInit579(
 static void dmInlineCandidates(id self, SEL cmd, id candidates, BOOL enableWheel) {
     if (oldInlineCandidates) ((void(*)(id, SEL, id, BOOL))oldInlineCandidates)(self, cmd, candidates, enableWheel);
     NSString *vid = readStringIvar(self, "_videoID");
+    if (vid.length) {
+        os_unfair_lock_lock(&storeLock);
+        [inflightVideos removeObject:vid];
+        os_unfair_lock_unlock(&storeLock);
+    }
     if ([candidates isKindOfClass:NSArray.class]) {
         for (id resp in (NSArray *)candidates) ingestInlineResponse(resp, vid);
     }
