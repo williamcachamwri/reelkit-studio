@@ -17,7 +17,9 @@ void RSInitialize(void) {
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *s=[@{@"downloads":@YES,@"mini":@(![d boolForKey:@"ReelKit579.disableMini"]),
         @"autoPiP":@YES,@"seek":@YES,@"speed":@1,@"keepReels":@YES,@"keepFeed":@YES,@"links":@YES,
-        @"qsGallery":@YES,@"qsAllowScreenshot":@YES} mutableCopy];
+        @"qsGallery":@YES,@"qsAllowScreenshot":@YES,
+        @"danmaku":@NO,@"danmakuRegion":@0,@"danmakuOpacity":@0.88,
+        @"danmakuSpeed":@1.0,@"danmakuFontSize":@15.0,@"danmakuAuthor":@NO} mutableCopy];
     NSDictionary *persisted=[d dictionaryForKey:group];
     for (NSString *key in persisted) if ([persisted[key] isKindOfClass:NSNumber.class]) s[key]=persisted[key];
     if (![s[@"speed"] doubleValue] || [s[@"speed"] doubleValue]<.5 || [s[@"speed"] doubleValue]>3) s[@"speed"]=@1;
