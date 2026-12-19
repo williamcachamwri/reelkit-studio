@@ -59,11 +59,18 @@ static void repaint(UIView *view,BOOL enabled,NSUInteger depth) {
     for (UIView *sub in view.subviews) repaint(sub,enabled,depth+1);
 }
 
-static IMP forcedSDR,hdrConfig,metalHDR,disableHDR,inverseHDR;
+static IMP forcedSDR,hdrConfig,metalHDR,disableHDR,inverseHDR,supportsHDRIMP,claimSDR2HDRIMP;
 static char lastNativeDisable,ownsDisable;
 static __weak id currentPlayer;
 static BOOL smartSDR(id obj,SEL cmd) {
     return RSOn(@"sdr") || ((BOOL(*)(id,SEL))forcedSDR)(obj,cmd);
+}
+static BOOL noSupportsHDR(id obj,SEL cmd) {
+    return RSOn(@"sdr") ? NO : (supportsHDRIMP && ((BOOL(*)(id,SEL))supportsHDRIMP)(obj,cmd));
+}
+static void skipClaimSDR2HDR(id obj,SEL cmd) {
+    if (RSOn(@"sdr")) return;
+    if (claimSDR2HDRIMP) ((void(*)(id,SEL))claimSDR2HDRIMP)(obj,cmd);
 }
 static BOOL videoHDR(id obj,SEL cmd) {
     if (RSOn(@"sdr")) return NO;
@@ -165,6 +172,8 @@ void RSInstallAppearance(void) {
     Class player=objc_getClass("FBVideoPlaybackController");
     Class component=objc_getClass("FBVideoStatefulViewComponent");
     RKReplace(player,"disableHDR:","v20@0:8B16",(IMP)nativeHDR,&disableHDR);
+    RKReplace(player,"supportsHDR","B16@0:8",(IMP)noSupportsHDR,&supportsHDRIMP);
+    RKReplace(player,"_claimMLSDR2HDRFilter","v16@0:8",(IMP)skipClaimSDR2HDR,&claimSDR2HDRIMP);
     RKReplace(player,"precomputedEnableCAMetalLayerInverseTonemap","B16@0:8",(IMP)videoHDR,&inverseHDR);
     RKReplace(component,"precomputedShouldConfigureForHDRPlayer","B16@0:8",(IMP)videoHDR,&hdrConfig);
     RKReplace(component,"enableHDRForCAMetalLayerInPlaybackComponent","B16@0:8",(IMP)videoHDR,&metalHDR);
