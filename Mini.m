@@ -151,6 +151,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
         [n addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
         [n addObserver:self selector:@selector(loop:) name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
         [n addObserver:self selector:@selector(resetTile:) name:@"RSResetTile" object:nil];
+        [n addObserver:self selector:@selector(sleepFired:) name:@"RSSleepFired" object:nil];
         NSDictionary *saved=[NSUserDefaults.standardUserDefaults dictionaryForKey:@"ReelKit579.tile"];
         if ([saved isKindOfClass:NSDictionary.class] && [saved[@"w"] doubleValue]>0) {
             _customWidth=[saved[@"w"] doubleValue];
@@ -165,6 +166,12 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     self.customWidth=0;
     self.customCenter=CGPointZero;
     [self layout];
+}
+- (void)sleepFired:(NSNotification *)note {
+    if (!self.player) return;
+    self.pausedByUser=YES;
+    [self.player pause];
+    [self updatePlayIcon];
 }
 - (void)saveTile {
     if (!self.hasCustomLayout) return;
