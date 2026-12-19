@@ -154,28 +154,26 @@ static void restoreHistoryMutedPlayers(void) {
     }
     for (id p in list) setMutedForHistory(p, NO);
 }
-static void silenceControllerForHistory(id p) {
+static void muteControllerForHistory(id p) {
     if (!p) return;
     if (!mutedByHistory) mutedByHistory = NSHashTable.weakObjectsHashTable;
     @synchronized(mutedByHistory) {
         [mutedByHistory addObject:p];
     }
     setMutedForHistory(p, YES);
-    if (RKMatch(p, "pauseFromCallsite:", "v24@0:8@16"))
-        ((void(*)(id,SEL,id))objc_msgSend)(p, sel_registerName("pauseFromCallsite:"), @"ReelKitHistoryMini");
 }
-static void pauseUnderlyingVideo(UIViewController *vc) {
+static void muteUnderlyingVideo(UIViewController *vc) {
     if (!vc) return;
     id p=field(vc,"videoPlaybackController");
     if (!p) {
         @try { p=[vc valueForKey:@"_videoPlaybackController"]; }
         @catch (NSException *exc) { p=nil; }
     }
-    silenceControllerForHistory(p);
+    muteControllerForHistory(p);
     id prior=nil;
     @try { prior=[vc valueForKey:@"_playbackControllerPlayingAtWillDisappear"]; }
     @catch (NSException *exc) { prior=nil; }
-    if (prior && prior!=p) silenceControllerForHistory(prior);
+    if (prior && prior!=p) muteControllerForHistory(prior);
 }
 static RKMiniSession *session(UIWindow *window,BOOL create) {
     if (!window) return nil;
@@ -517,7 +515,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     [v addGestureRecognizer:pan];
     UIPinchGestureRecognizer *pinch=[[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
     [v addGestureRecognizer:pinch];
-    if (self.historyPinned && self.historyUnderlyingVC) pauseUnderlyingVideo(self.historyUnderlyingVC);
+    if (self.historyPinned && self.historyUnderlyingVC) muteUnderlyingVideo(self.historyUnderlyingVC);
     [self updateIcon]; [self updatePlayIcon]; self.index=0;
     __weak typeof(self) weak=self;
     self.timer=[NSTimer scheduledTimerWithTimeInterval:.24 repeats:YES block:^(NSTimer *t){[weak tick];}];
@@ -725,10 +723,10 @@ void RKStartHistoryMiniPlayer(NSString *clip, NSArray<NSURL *> *urls, double sec
     lastSession=s;
     UIViewController *priorOwner=s.owner;
     id priorPlayback=s.playback;
-    if (priorPlayback) silenceControllerForHistory(priorPlayback);
+    if (priorPlayback) muteControllerForHistory(priorPlayback);
     if (priorOwner) {
         s.historyUnderlyingVC=priorOwner;
-        pauseUnderlyingVideo(priorOwner);
+        muteUnderlyingVideo(priorOwner);
     }
     [s clear];
     s.window=w;
@@ -816,11 +814,12 @@ void RKMiniAppear(UIViewController *vc) {
         s.historyGuardUntil=0;
     }
     // Backing out of a History Reel exposes the underlying Reels tab or News Feed.
-    // Keep the pinned History Mini Player alive and silence the underlying player.
+    // Keep the pinned History Mini Player on top and only mute Reels for you so
+    // the user can keep scrolling Reels for you silently underneath.
     if ((s.standaloneHistory || s.owner!=vc) && ((s.historyPinned && (s.away || s.tile)) ||
                         (s.historyPoppingOwner && s.historyGuardUntil>now()))) {
         s.historyUnderlyingVC=vc;
-        pauseUnderlyingVideo(vc);
+        muteUnderlyingVideo(vc);
         if (s.tile) [w bringSubviewToFront:s.tile];
         return;
     }
@@ -902,8 +901,8 @@ static void progress(UIViewController *vc,SEL cmd,id vid,double percent,double t
     ((void(*)(id,SEL,id,double,double,id,id,id))oldProgress)(vc,cmd,vid,percent,time,context,p,manager);
     if (![NSThread isMainThread]) return;
     if (RKIsHistoryMiniPinnedFor(vc)) {
-        silenceControllerForHistory(p);
-        pauseUnderlyingVideo(vc);
+        muteControllerForHistory(p);
+        muteUnderlyingVideo(vc);
         return;
     }
     RKMiniSession *s=ownerSession(vc);
@@ -925,8 +924,8 @@ static void started(UIViewController *vc,SEL cmd,id video,NSInteger position,id 
     ((void(*)(id,SEL,id,NSInteger,id,id))oldStart)(vc,cmd,video,position,analytics,p);
     if (![NSThread isMainThread]) return;
     if (RKIsHistoryMiniPinnedFor(vc)) {
-        silenceControllerForHistory(p);
-        pauseUnderlyingVideo(vc);
+        muteControllerForHistory(p);
+        muteUnderlyingVideo(vc);
         return;
     }
     RKMiniSession *s=ownerSession(vc);
