@@ -386,7 +386,9 @@ void RSNotice(NSString *message) {
         RSNotice(@"Đã đặt lại cửa sổ nhỏ.");return;
     }
     if ([key isEqual:@"split"]) {
-        [self dismissViewControllerAnimated:YES completion:^{ RSPresentSplit(); }];
+        [self dismissViewControllerAnimated:YES completion:^{
+            dispatch_async(dispatch_get_main_queue(), ^{ RSPresentSplit(); });
+        }];
         return;
     }
     BOOL speed=[key isEqual:@"speed"];
