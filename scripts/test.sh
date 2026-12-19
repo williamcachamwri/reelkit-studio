@@ -9,5 +9,6 @@ cc=(xcrun --sdk macosx clang -Isrc -Wall -Werror)
 "${cc[@]}" tests/MiniTests.c -o build/mini-tests && build/mini-tests
 "${cc[@]}" tests/QuicksnapTests.c -o build/quicksnap-tests && build/quicksnap-tests
 "${cc[@]}" tests/SplitTests.c -o build/split-tests && build/split-tests
+"${cc[@]}" tests/DanmakuTests.c -o build/danmaku-tests && build/danmaku-tests
 "${cc[@]}" -fobjc-arc -framework Foundation tests/DownloadTests.m -o build/download-tests && build/download-tests
 "${cc[@]}" -fobjc-arc -framework Foundation src/CleanURL.m tests/StudioTests.m -o build/studio-tests && build/studio-tests
