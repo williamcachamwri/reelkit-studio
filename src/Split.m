@@ -187,6 +187,47 @@ static void applyMuteDirect(id ctrl, BOOL muted) {
         ((void(*)(id, SEL, BOOL, id, id))objc_msgSend)(ctrl, sel_registerName("setMuted:callsite:reason:"), muted, splitCallsite, @"split_audio_focus");
     }
 }
+static void purgeVCFromSectionManager(UIViewController *host, UIViewController *target) {
+    if (!host || !target) return;
+    id mgr = sectionManagerFromHost(host);
+    if (!mgr) return;
+    @try {
+        Ivar bmIv = class_getInstanceVariable(object_getClass(mgr), "_viewControllerCacheForBookmark");
+        if (bmIv) {
+            id dict = object_getIvar(mgr, bmIv);
+            if ([dict isKindOfClass:NSMutableDictionary.class]) {
+                NSMutableArray *keysToClear = [NSMutableArray array];
+                [(NSMutableDictionary *)dict enumerateKeysAndObjectsUsingBlock:^(id key, id val, BOOL *stop) {
+                    if (val == target || vcContainsVC(val, target, 0) ||
+                        ([val isKindOfClass:NSArray.class] && [(NSArray *)val containsObject:target])) {
+                        [keysToClear addObject:key];
+                    }
+                }];
+                for (id key in keysToClear) {
+                    if (RKMatch(mgr, "clearViewControllerForBookmark:", "v24@0:8@16")) {
+                        ((void(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("clearViewControllerForBookmark:"), key);
+                    }
+                    [(NSMutableDictionary *)dict removeObjectForKey:key];
+                }
+            }
+        }
+        Ivar vcIv = class_getInstanceVariable(object_getClass(mgr), "_viewControllerCache");
+        if (vcIv) {
+            id dict = object_getIvar(mgr, vcIv);
+            if ([dict isKindOfClass:NSMutableDictionary.class]) {
+                NSMutableArray *keysToRemove = [NSMutableArray array];
+                [(NSMutableDictionary *)dict enumerateKeysAndObjectsUsingBlock:^(id key, id val, BOOL *stop) {
+                    if (val == target || vcContainsVC(val, target, 0) ||
+                        ([val isKindOfClass:NSArray.class] && [(NSArray *)val containsObject:target])) {
+                        [keysToRemove addObject:key];
+                    }
+                }];
+                for (id key in keysToRemove) [(NSMutableDictionary *)dict removeObjectForKey:key];
+            }
+        }
+    } @catch (NSException *exc) {
+    }
+}
 static void detachChildVC(UIViewController *child) {
     if (!child || !child.parentViewController) return;
     [child willMoveToParentViewController:nil];
@@ -218,6 +259,13 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 @property(nonatomic, weak) UIView *origReelsSuperview;
 @property(nonatomic) CGRect origHomeFrame;
 @property(nonatomic) CGRect origReelsFrame;
+@property(nonatomic) CGSize origReelsFullSize;
+@property(nonatomic) CGAffineTransform origHomeTransform;
+@property(nonatomic) CGAffineTransform origReelsTransform;
+@property(nonatomic) UIViewAutoresizing origHomeAutoresizing;
+@property(nonatomic) UIViewAutoresizing origReelsAutoresizing;
+@property(nonatomic) BOOL origHomeTranslates;
+@property(nonatomic) BOOL origReelsTranslates;
 @property(nonatomic, weak) UINavigationController *origSharedNav;
 @property(nonatomic, copy) NSArray<UIViewController *> *origSharedNavVCs;
 @property(nonatomic) UIEdgeInsets origHomeInsets;
@@ -331,13 +379,48 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
+- (void)layoutPaneContents {
+    UIView *homeView = self.homeVC.viewIfLoaded;
+    UIView *reelsView = self.reelsVC.viewIfLoaded;
+    UIView *homePane = self.reelsOnTop ? self.bottomPane : self.topPane;
+    UIView *reelsPane = self.reelsOnTop ? self.topPane : self.bottomPane;
+    if (homeView && homePane) {
+        homeView.transform = CGAffineTransformIdentity;
+        homeView.translatesAutoresizingMaskIntoConstraints = YES;
+        homeView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        homeView.frame = homePane.bounds;
+        [homeView setNeedsLayout];
+    }
+    if (reelsView && reelsPane && reelsPane.bounds.size.width >= 40 && reelsPane.bounds.size.height >= 40) {
+        CGSize full = self.origReelsFullSize;
+        if (full.width < 100 || full.height < 200) {
+            full = self.view.bounds.size;
+        }
+        if (full.width < 100 || full.height < 200) {
+            full = UIScreen.mainScreen.bounds.size;
+        }
+        double padTop = self.reelsOnTop ? MAX(0.0, self.view.safeAreaInsets.top) : 0.0;
+        double padBot = self.reelsOnTop ? 0.0 : MAX(0.0, self.view.safeAreaInsets.bottom);
+        double availH = MAX(40.0, reelsPane.bounds.size.height - padTop - padBot);
+        double availW = MAX(40.0, reelsPane.bounds.size.width);
+        double scale = rsSplitAspectFitScale(availW, availH, full.width, full.height);
+        reelsView.translatesAutoresizingMaskIntoConstraints = YES;
+        reelsView.autoresizingMask = UIViewAutoresizingNone;
+        reelsView.bounds = CGRectMake(0, 0, full.width, full.height);
+        reelsView.transform = CGAffineTransformMakeScale(scale, scale);
+        reelsView.center = CGPointMake(reelsPane.bounds.size.width * 0.5, padTop + availH * 0.5);
+    }
+}
 - (void)mountPanes {
     UIViewController *topVC = self.reelsOnTop ? self.reelsVC : self.homeVC;
     UIViewController *botVC = self.reelsOnTop ? self.homeVC : self.reelsVC;
     topVC.additionalSafeAreaInsets = UIEdgeInsetsZero;
     botVC.additionalSafeAreaInsets = UIEdgeInsetsZero;
+    self.topPane.backgroundColor = self.reelsOnTop ? UIColor.blackColor : RSFBSurface();
+    self.bottomPane.backgroundColor = self.reelsOnTop ? RSFBSurface() : UIColor.blackColor;
     attachChildVC(self, topVC, self.topPane);
     attachChildVC(self, botVC, self.bottomPane);
+    [self layoutPaneContents];
     [self.view bringSubviewToFront:self.dividerBar];
 }
 - (void)refreshChrome {
@@ -360,11 +443,9 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
         self.panesMounted = YES;
         [self mountPanes];
         [self applyAudioFocus];
+        return;
     }
-    UIViewController *topVC = self.reelsOnTop ? self.reelsVC : self.homeVC;
-    UIViewController *botVC = self.reelsOnTop ? self.homeVC : self.reelsVC;
-    if (topVC.viewIfLoaded) topVC.viewIfLoaded.frame = self.topPane.bounds;
-    if (botVC.viewIfLoaded) botVC.viewIfLoaded.frame = self.bottomPane.bounds;
+    if (self.panesMounted && !self.closing) [self layoutPaneContents];
 }
 - (void)handleDividerPan:(UIPanGestureRecognizer *)g {
     CGFloat y = [g locationInView:self.view].y;
@@ -460,11 +541,34 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 
     detachChildVC(home);
     detachChildVC(reels);
+    if (home.viewIfLoaded) {
+        home.viewIfLoaded.transform = self.origHomeTransform;
+        home.viewIfLoaded.translatesAutoresizingMaskIntoConstraints = self.origHomeTranslates;
+        home.viewIfLoaded.autoresizingMask = self.origHomeAutoresizing;
+        home.viewIfLoaded.hidden = NO;
+        home.viewIfLoaded.alpha = 1.0;
+    }
+    if (reels.viewIfLoaded) {
+        reels.viewIfLoaded.transform = self.origReelsTransform;
+        reels.viewIfLoaded.translatesAutoresizingMaskIntoConstraints = self.origReelsTranslates;
+        reels.viewIfLoaded.autoresizingMask = self.origReelsAutoresizing;
+        reels.viewIfLoaded.hidden = NO;
+        reels.viewIfLoaded.alpha = 1.0;
+    }
     home.additionalSafeAreaInsets = self.origHomeInsets;
     reels.additionalSafeAreaInsets = self.origReelsInsets;
 
+    if (self.origSharedNav && self.origSharedNavVCs.count) {
+        @try {
+            [self.origSharedNav setViewControllers:@[] animated:NO];
+            [self.origSharedNav setViewControllers:self.origSharedNavVCs animated:NO];
+        } @catch (NSException *exc) {
+        }
+    }
+    UIViewController *toRestore = nil;
     if (host) {
-        UIViewController *toRestore = (origContent == home || origContent == reels) ? origContent : (home ?: origContent);
+        toRestore = (origContent == home || origContent == reels || origContent == self.origSharedNav)
+            ? origContent : (home ?: origContent);
         if (toRestore && origSetContentIMP) {
             ((void(*)(id, SEL, id))origSetContentIMP)(host, sel_registerName("setContentViewController:"), toRestore);
         }
@@ -478,14 +582,14 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
                 }
             }
         }
+        // Ensure the non-active split tab is never left covering the restored tab inside host.
+        if (home && home != toRestore && home.parentViewController == host) detachChildVC(home);
+        if (reels && reels != toRestore && reels.parentViewController == host) detachChildVC(reels);
+        if (RKMatch(host, "remountTabBar", "v16@0:8")) {
+            ((void(*)(id, SEL))objc_msgSend)(host, sel_registerName("remountTabBar"));
+        }
         [host.viewIfLoaded setNeedsLayout];
         [host.viewIfLoaded layoutIfNeeded];
-    }
-    if (self.origSharedNav && self.origSharedNavVCs.count) {
-        @try {
-            [self.origSharedNav setViewControllers:self.origSharedNavVCs animated:NO];
-        } @catch (NSException *exc) {
-        }
     }
     if (origHomeParent && origHomeParent != host && origHomeParent != self.origSharedNav && !home.parentViewController) {
         UIView *slot = self.origHomeSuperview ?: origHomeParent.viewIfLoaded;
@@ -504,6 +608,18 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
                 reels.viewIfLoaded.frame = self.origReelsFrame;
             }
         }
+    }
+    // If either tab ended up detached from its original hierarchy, clear its stale cache entry
+    // so tapping that tab in Facebook always creates a clean, working tab instead of showing Home.
+    if (home && !home.parentViewController && home != toRestore) {
+        purgeVCFromSectionManager(host, home);
+        if (cachedHomeVC == home) cachedHomeVC = nil;
+        if (cachedHomeLeafVC == home) cachedHomeLeafVC = nil;
+    }
+    if (reels && !reels.parentViewController && reels != toRestore) {
+        purgeVCFromSectionManager(host, reels);
+        if (cachedReelsVC == reels) cachedReelsVC = nil;
+        if (cachedReelsLeafVC == reels) cachedReelsLeafVC = nil;
     }
     self.homeVC = nil;
     self.reelsVC = nil;
@@ -669,6 +785,15 @@ void RSPresentSplit(void) {
     split.origReelsSuperview = reels.viewIfLoaded.superview;
     split.origHomeFrame = home.viewIfLoaded ? home.viewIfLoaded.frame : CGRectZero;
     split.origReelsFrame = reels.viewIfLoaded ? reels.viewIfLoaded.frame : CGRectZero;
+    CGSize fullScreen = host.viewIfLoaded ? host.viewIfLoaded.bounds.size : UIScreen.mainScreen.bounds.size;
+    split.origReelsFullSize = (reels.viewIfLoaded && reels.viewIfLoaded.bounds.size.width >= 100 && reels.viewIfLoaded.bounds.size.height >= 200)
+        ? reels.viewIfLoaded.bounds.size : fullScreen;
+    split.origHomeTransform = home.viewIfLoaded ? home.viewIfLoaded.transform : CGAffineTransformIdentity;
+    split.origReelsTransform = reels.viewIfLoaded ? reels.viewIfLoaded.transform : CGAffineTransformIdentity;
+    split.origHomeAutoresizing = home.viewIfLoaded ? home.viewIfLoaded.autoresizingMask : (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+    split.origReelsAutoresizing = reels.viewIfLoaded ? reels.viewIfLoaded.autoresizingMask : (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+    split.origHomeTranslates = home.viewIfLoaded ? home.viewIfLoaded.translatesAutoresizingMaskIntoConstraints : YES;
+    split.origReelsTranslates = reels.viewIfLoaded ? reels.viewIfLoaded.translatesAutoresizingMaskIntoConstraints : YES;
     split.origSharedNav = sharedNav;
     split.origSharedNavVCs = sharedNavVCs;
     split.modalPresentationStyle = UIModalPresentationFullScreen;
