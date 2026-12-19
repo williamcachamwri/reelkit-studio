@@ -103,8 +103,14 @@ void RSVideoAppearance(id playback) {
 // Only undo a transition we initiated, leaving a user's native clear mode intact.
 static NSHashTable *mounted;
 static NSHashTable<UIViewController *> *visible;
-static IMP mountedIMP,remountedIMP,unmountIMP,captions;
+static IMP mountedIMP,remountedIMP,unmountIMP,captions,clearStoreIMP,clearStoreVideoIMP;
 static char clearOwned;
+static BOOL clearStoreOn(id obj,SEL cmd) {
+    return RSOn(@"cleanReels") || (clearStoreIMP && ((BOOL(*)(id,SEL))clearStoreIMP)(obj,cmd));
+}
+static BOOL clearStoreVideoOn(id obj,SEL cmd,id videoID) {
+    return RSOn(@"cleanReels") || (clearStoreVideoIMP && ((BOOL(*)(id,SEL,id))clearStoreVideoIMP)(obj,cmd,videoID));
+}
 static BOOL captionsActive(id obj,SEL cmd,const void *props,const void *state) {
     return !RSOn(@"cleanReels") && ((BOOL(*)(id,SEL,const void *,const void *))captions)(obj,cmd,props,state);
 }
@@ -185,6 +191,9 @@ void RSInstallAppearance(void) {
     RKReplace(shorts,"willUnmount","v16@0:8",(IMP)willUnmount,&unmountIMP);
     RKReplace(object_getClass(objc_getClass("FBShortsViewerOverlayConfigHelpers")),
         "areCaptionsActiveInClearModeWithProps:state:","B32@0:8r^v16r^v24",(IMP)captionsActive,&captions);
+    Class clearStore=objc_getClass("_TtC25FBShortsClearModeSettings30FBShortsClearModeSettingsStore");
+    RKReplace(clearStore,"isClearModeOn","B16@0:8",(IMP)clearStoreOn,&clearStoreIMP);
+    RKReplace(clearStore,"isClearModeOnForVideoID:","B24@0:8@16",(IMP)clearStoreVideoOn,&clearStoreVideoIMP);
     [NSNotificationCenter.defaultCenter addObserverForName:RSChanged object:nil queue:NSOperationQueue.mainQueue
         usingBlock:^(NSNotification *n) {
         if ([n.object isEqual:@"cleanReels"]) refreshClear();
