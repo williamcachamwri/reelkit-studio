@@ -49,3 +49,17 @@ static inline double rsSplitRatioFromTouch(double touchY, double totalHeight,
     if (usable < 80.0) return 0.5;
     return rsSplitClampRatio((touchY - ts - dividerHeight * 0.5) / usable);
 }
+
+static inline double rsSplitAspectFitScale(double paneW, double paneH,
+                                           double fullW, double fullH) {
+    if (!isfinite(paneW) || !isfinite(paneH) || !isfinite(fullW) || !isfinite(fullH) ||
+        paneW <= 0.0 || paneH <= 0.0 || fullW <= 0.0 || fullH <= 0.0) {
+        return 1.0;
+    }
+    double sx = paneW / fullW;
+    double sy = paneH / fullH;
+    double s = sx < sy ? sx : sy;
+    if (s > 1.0) s = 1.0;
+    if (s < 0.1) s = 0.1;
+    return s;
+}
