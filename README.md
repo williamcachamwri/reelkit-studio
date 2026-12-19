@@ -4,7 +4,7 @@ Dynamic library (`ReelKit.dylib`) targeting Facebook for iOS `579.0.0` (`CFBundl
 
 ## Features
 
-- Playback: speed control (`0.5x` to `3x`), auto-scroll on end/loop, background audio, one-shot sleep timer, resume position, 50-item local watch history, and conflict-free double-tap seek (`-10s` on left 30%, `+10s` on right 30%, native double-tap like in center 40%).
+- Playback: speed control (`0.5x` to `3x`), auto-scroll on end/loop, background audio, one-shot sleep timer, resume position, 50-item local watch history with saved HTTPS playback URLs and a standalone `RSHistoryPlayerViewController` (avoiding Facebook's `fb://shorts` routing into Reels for you), and conflict-free double-tap seek (`-10s` on left 30%, `+10s` on right 30%, native double-tap like in center 40%).
 - Picture in Picture: enables Facebook's PiP config flags and falls back to a system `AVPictureInPictureController` when native PiP is unavailable or fails to start within `0.85s`.
 - Mini Player: floats across `FBTabBar`, `FBFloatingTabBar`, and `FBNativeTabBar` tab switches, back navigation from Saved/History Reels, and profile pushes. Backing out of a watch-history Reel pins its mini player across `viewWillDisappear:`/`viewDidAppear:` transitions and pauses the underlying video player until closed or restored. Supports drag, pinch resize, bottom scrubbing, single-tap controls (`-10s`, play/pause, `+10s`, mute, close, auto-hide after `3s`), and double-tap to return to the Reel.
 - Downloads: save Reels, feed videos (two-finger long-press), and Stories via `UIActivityViewController`, with an optional quick-HD mode that skips the quality picker.
