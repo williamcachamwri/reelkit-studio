@@ -158,6 +158,7 @@ static void extractMeta(id story,id videoFrag,id playbackItem,NSString *fallback
             ?: numericID(obj(media,"videoID"))
             ?: numericID(fallbackID);
         if (vid.length) cacheMeta(vid,caption,author,thumbURL);
+        if (story && vid.length) RSDanmakuIngestStory(story,vid);
         NSString *fbID=numericID(fallbackID);
         if (fbID.length && ![fbID isEqual:vid]) cacheMeta(fbID,caption,author,thumbURL);
     } @catch (NSException *exc) {
@@ -1372,6 +1373,7 @@ void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
         [s advance:p];
     }
     s.updatedAt=clockNow();s.lastTime=current;
+    RSDanmakuSetVideo(vc,key);
     if (requested && clockNow()>requestExpires) requested=nil;
     if (requested || previousLaunch) restorePosition(s,requested ?: previousLaunch);
     [s configure];
