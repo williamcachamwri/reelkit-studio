@@ -40,11 +40,18 @@ BOOL RSFilterModel(id model) {
         if ([kind hasSuffix:@"FeedUnitItem"] || [kind hasSuffix:@"Connection"] ||
             [kind hasSuffix:@"UsersEdge"]) return NO;
         NSString *category=token(model,"category");
-        if (friends && ([category isEqual:@"PYMK_FEED"] || [category isEqual:@"PYMK"])) return YES;
-        if (groups && [category isEqual:@"GROUPS_YOU_SHOULD_JOIN"]) return YES;
-        if (posts && ([category isEqual:@"SUGGESTED_POST"] || [category isEqual:@"ENGAGEMENT_QP"] ||
-                      [category isEqual:@"ENGAGEMENT"])) return YES;
-        if (posts && [kind hasSuffix:@"FeedUnit"] && [token(model,"feedUnitType") isEqual:@"SUGGESTED_POST"]) return YES;
+        NSString *upperCat=category.uppercaseString;
+        if (friends && ([upperCat isEqual:@"PYMK_FEED"] || [upperCat isEqual:@"PYMK"])) return YES;
+        if (groups && [upperCat isEqual:@"GROUPS_YOU_SHOULD_JOIN"]) return YES;
+        if (posts && ([upperCat isEqual:@"SUGGESTED_POST"] || [upperCat isEqual:@"SUGGESTED_FOR_YOU"] ||
+                      [upperCat isEqual:@"FEED_UNIT_SUGGESTED"] || [upperCat isEqual:@"ENGAGEMENT_QP"] ||
+                      [upperCat isEqual:@"ENGAGEMENT"] || [upperCat isEqual:@"RECOMMENDED"] ||
+                      [upperCat isEqual:@"DISCOVER"])) return YES;
+        if (posts && ([kind hasSuffix:@"FeedUnit"] || [kind hasSuffix:@"FeedStory"])) {
+            NSString *unitType=token(model,"feedUnitType").uppercaseString;
+            if ([unitType isEqual:@"SUGGESTED_POST"] || [unitType isEqual:@"RECOMMENDED"] ||
+                [unitType isEqual:@"SUGGESTED_FOR_YOU"] || [unitType containsString:@"SUGGEST"]) return YES;
+        }
         return NO;
     } @catch (NSException *exception) {
         return NO;
