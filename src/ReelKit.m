@@ -7,10 +7,11 @@
 void RKInstallMini(Class player);
 void RKInstallRefresh(void);
 void RKMiniAppear(UIViewController *vc);
+void RKMiniWillDisappear(UIViewController *vc);
 void RKMiniDisappear(UIViewController *vc);
 static NSString *const preferences=@"ReelKit579.filters";
 static char buttonKey,dlButtonKey,cfgButtonKey;
-static IMP appear,disappear;
+static IMP appear,willDisappearIMP,disappear;
 static BOOL yesValue(id obj, SEL cmd) { return YES; }
 static BOOL noValue(id obj, SEL cmd) { return NO; }
 static BOOL renderFix(id obj,SEL cmd,id provider,id admin) { return YES; }
@@ -317,8 +318,10 @@ static UIButton *overlayButton(NSString *symbol,NSString *label,SEL action) {
 static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
     ((void(*)(id,SEL,BOOL))appear)(vc,cmd,animated);
     RKMiniAppear(vc);
-    RSPlayerShown(vc);
-    RSAppear(vc);
+    if (!RKIsHistoryMiniPinnedFor(vc)) {
+        RSPlayerShown(vc);
+        RSAppear(vc);
+    }
     UIView *view=vc.viewIfLoaded;
     if (!view || objc_getAssociatedObject(vc,&buttonKey)) return;
     RK579Button *button=[[RK579Button alloc] initWithFrame:CGRectZero];
@@ -358,6 +361,10 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
         [cfg.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:10]]];
     objc_setAssociatedObject(vc,&cfgButtonKey,cfg,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
+    RKMiniWillDisappear(vc);
+    if (willDisappearIMP) ((void(*)(id,SEL,BOOL))willDisappearIMP)(vc,cmd,animated);
+}
 static void didDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerHidden(vc);
     RSDisappear(vc);
@@ -373,9 +380,11 @@ static void didDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
 __attribute__((constructor)) static void installReelKit(void) {
     @autoreleasepool {
         NSDictionary *info=NSBundle.mainBundle.infoDictionary;
-        if (![info[@"CFBundleExecutable"] isEqual:@"Facebook"] ||
-            ![info[@"CFBundleVersion"] isEqual:@"1068430959"] ||
-            ![info[@"CFBundleShortVersionString"] isEqual:@"579.0.0"]) return;
+        NSString *shortVer=info[@"CFBundleShortVersionString"];
+        NSString *buildVer=info[@"CFBundleVersion"];
+        BOOL supported=([shortVer isEqual:@"579.0.0"] && [buildVer isEqual:@"1068430959"]) ||
+                       ([shortVer isEqual:@"590.1.0"] && [buildVer isEqual:@"1136033637"]);
+        if (![info[@"CFBundleExecutable"] isEqual:@"Facebook"] || !supported) return;
         RSInitialize();
         NSNumber *mask=[NSUserDefaults.standardUserDefaults objectForKey:preferences];
         if ([mask isKindOfClass:NSNumber.class]) RKSet(mask.unsignedIntValue);
@@ -399,6 +408,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RSInstallLinks();
         RSInstallSettings();
         RKReplace(player,"viewDidAppear:","v20@0:8B16",(IMP)didAppear,&appear);
+        RKReplace(player,"viewWillDisappear:","v20@0:8B16",(IMP)willDisappear,&willDisappearIMP);
         RKReplace(player,"viewDidDisappear:","v20@0:8B16",(IMP)didDisappear,&disappear);
     }
 }
