@@ -1,6 +1,8 @@
 #import "Studio.h"
 #import "QuicksnapPolicy.h"
+#import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <PhotosUI/PhotosUI.h>
 #import <QuartzCore/QuartzCore.h>
@@ -20,16 +22,34 @@ static double pendingExpires;
 static double pendingConsumedUntil;
 static uint64_t pendingGeneration;
 
-static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout;
+static _Thread_local BOOL inQSProtectedSetup;
+static NSHashTable<UIViewController *> *activeQSViewers;
+static NSMapTable<Class, NSValue *> *viewerAppearMap, *viewerDisappearMap;
+
+static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout, oldProtectedSetCanvas;
+static IMP oldProtectedInitMB, oldProtectedInitFull;
+static IMP oldEduInitMedia, oldEduInitFrame;
+static IMP oldTFSetSecure;
+static IMP oldNCPost, oldNCPostNote;
 static IMP oldCreationAppear, oldCreationLayout;
 static IMP oldOpticTakePhoto, oldWrapperTakePhoto;
 static IMP oldOpticNextFrame, oldWrapperNextFrame;
 static IMP oldPhotoResultImage, oldSampleBufferImage;
+static IMP oldNativeCaptureDelegate, oldOpticCaptureDelegate;
 static atomic_bool qsHooksInstalled;
 static atomic_bool qsLoadQueued;
+static BOOL globalHooksInstalled;
 static BOOL dyldRegistered;
 
 static double clockNow(void) { return NSProcessInfo.processInfo.systemUptime; }
+
+static BOOL hasActiveQSViewer(void) {
+    if (!activeQSViewers) return NO;
+    for (UIViewController *vc in activeQSViewers.allObjects) {
+        if (vc.viewIfLoaded.window != nil) return YES;
+    }
+    return NO;
+}
 
 static UIImage *activePendingImage(BOOL markConsumed) {
     os_unfair_lock_lock(&pendingLock);
@@ -69,7 +89,7 @@ static uint64_t armPendingMedia(UIImage *image, CVPixelBufferRef buffer) {
     pendingImage = image;
     if (pendingBuffer) CFRelease(pendingBuffer);
     pendingBuffer = buffer ? (CVPixelBufferRef)CFRetain(buffer) : NULL;
-    pendingExpires = image ? (clockNow() + 12.0) : 0;
+    pendingExpires = image ? (clockNow() + 14.0) : 0;
     pendingConsumedUntil = 0;
     uint64_t gen = ++pendingGeneration;
     os_unfair_lock_unlock(&pendingLock);
@@ -201,13 +221,84 @@ static int resolveTargetSize(UIViewController *creationVC) {
     return RSQuicksnapTargetSize(serverSize);
 }
 
-static void disableSecureFieldsInView(UIView *view, int depth) {
-    if (!view || depth > 4) return;
+static void clearLayerCaptureMask(CALayer *layer, int depth) {
+    if (!layer || depth > 5) return;
+    SEL setMask = sel_registerName("setDisableUpdateMask:");
+    if ([layer respondsToSelector:setMask]) {
+        ((void(*)(id, SEL, NSUInteger))objc_msgSend)(layer, setMask, 0);
+    }
+    for (CALayer *sub in layer.sublayers) clearLayerCaptureMask(sub, depth + 1);
+}
+
+static void unblockViewTree(UIView *view, int depth) {
+    if (!view || depth > 5) return;
+    clearLayerCaptureMask(view.layer, 0);
     if ([view isKindOfClass:UITextField.class]) {
         UITextField *tf = (UITextField *)view;
         if (tf.isSecureTextEntry) tf.secureTextEntry = NO;
     }
-    for (UIView *sub in view.subviews) disableSecureFieldsInView(sub, depth + 1);
+    Class eduCls = objc_getClass("_TtC35MSGQuicksnapScreenCaptureProtection48MSGQuicksnapScreenCaptureProtectionEducationView");
+    if (eduCls && [view isKindOfClass:eduCls]) {
+        view.hidden = YES;
+        view.alpha = 0;
+        view.userInteractionEnabled = NO;
+    }
+    for (UIView *sub in view.subviews) unblockViewTree(sub, depth + 1);
+}
+
+static void unblockProtectedView(UIView *self) {
+    if (!self || !RSOn(@"qsAllowScreenshot")) return;
+    BOOL prior = inQSProtectedSetup;
+    inQSProtectedSetup = YES;
+    @try {
+        if (RKMatch(self, "canvasView", "@16@0:8")) {
+            UIView *canvas = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("canvasView"));
+            if ([canvas isKindOfClass:UIView.class]) {
+                if (canvas.superview && canvas.superview != self) {
+                    [canvas removeFromSuperview];
+                    [self addSubview:canvas];
+                    canvas.frame = self.bounds;
+                    canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                }
+                clearLayerCaptureMask(canvas.layer, 0);
+            }
+        }
+        Ivar tfIvar = class_getInstanceVariable(object_getClass(self), "secureTextField");
+        if (tfIvar) {
+            ptrdiff_t off = ivar_getOffset(tfIvar);
+            if (off >= 8 && off <= 0x100 && (off % sizeof(void *)) == 0) {
+                void *raw = *(void **)((uint8_t *)(__bridge void *)self + off);
+                id candidate = (__bridge id)raw;
+                if ([candidate isKindOfClass:UITextField.class]) {
+                    UITextField *tf = (UITextField *)candidate;
+                    if (tf.isSecureTextEntry) tf.secureTextEntry = NO;
+                    clearLayerCaptureMask(tf.layer, 0);
+                }
+            }
+        }
+        unblockViewTree(self, 0);
+    } @finally {
+        inQSProtectedSetup = prior;
+    }
+}
+
+static void qsTFSetSecure(UITextField *self, SEL cmd, BOOL secure) {
+    if (inQSProtectedSetup && RSOn(@"qsAllowScreenshot")) secure = NO;
+    if (oldTFSetSecure) ((void(*)(id, SEL, BOOL))oldTFSetSecure)(self, cmd, secure);
+}
+
+static BOOL shouldSuppressQSNotification(NSNotificationName name) {
+    return RSOn(@"qsAllowScreenshot") && hasActiveQSViewer() &&
+           ([name isEqual:UIApplicationUserDidTakeScreenshotNotification] ||
+            [name isEqual:UIScreenCapturedDidChangeNotification]);
+}
+static void qsNCPost(NSNotificationCenter *self, SEL cmd, NSNotificationName name, id obj, NSDictionary *userInfo) {
+    if (shouldSuppressQSNotification(name)) return;
+    if (oldNCPost) ((void(*)(id, SEL, id, id, id))oldNCPost)(self, cmd, name, obj, userInfo);
+}
+static void qsNCPostNote(NSNotificationCenter *self, SEL cmd, NSNotification *note) {
+    if (note && shouldSuppressQSNotification(note.name)) return;
+    if (oldNCPostNote) ((void(*)(id, SEL, id))oldNCPostNote)(self, cmd, note);
 }
 
 static BOOL qsProtectEnabled(id cls, SEL cmd, id mailbox) {
@@ -222,20 +313,149 @@ static BOOL qsIsProtected(id self, SEL cmd) {
     if (RSOn(@"qsAllowScreenshot")) return NO;
     return oldIsProtected && ((BOOL(*)(id, SEL))oldIsProtected)(self, cmd);
 }
+
+typedef __attribute__((ns_returns_retained)) id (*QSInit1Fn)(__attribute__((ns_consumed)) id, SEL, id);
+typedef __attribute__((ns_returns_retained)) id (*QSInit3Fn)(__attribute__((ns_consumed)) id, SEL, id, BOOL, id);
+typedef __attribute__((ns_returns_retained)) id (*QSInitFrameFn)(__attribute__((ns_consumed)) id, SEL, CGRect);
+
+static __attribute__((ns_returns_retained)) id qsProtectedInitMB(__attribute__((ns_consumed)) id self, SEL cmd, id mailbox) {
+    BOOL prior = inQSProtectedSetup;
+    inQSProtectedSetup = YES;
+    id out = nil;
+    @try { out = ((QSInit1Fn)oldProtectedInitMB)(self, cmd, mailbox); }
+    @finally { inQSProtectedSetup = prior; }
+    if ([out isKindOfClass:UIView.class]) unblockProtectedView((UIView *)out);
+    return out;
+}
+static __attribute__((ns_returns_retained)) id qsProtectedInitFull(
+    __attribute__((ns_consumed)) id self, SEL cmd, id mailbox, BOOL includeEdu, id mediaManager) {
+    BOOL prior = inQSProtectedSetup;
+    inQSProtectedSetup = YES;
+    if (RSOn(@"qsAllowScreenshot")) includeEdu = NO;
+    id out = nil;
+    @try { out = ((QSInit3Fn)oldProtectedInitFull)(self, cmd, mailbox, includeEdu, mediaManager); }
+    @finally { inQSProtectedSetup = prior; }
+    if ([out isKindOfClass:UIView.class]) unblockProtectedView((UIView *)out);
+    return out;
+}
+static void qsProtectedSetCanvas(UIView *self, SEL cmd, UIView *canvas) {
+    BOOL prior = inQSProtectedSetup;
+    inQSProtectedSetup = YES;
+    @try { if (oldProtectedSetCanvas) ((void(*)(id, SEL, id))oldProtectedSetCanvas)(self, cmd, canvas); }
+    @finally { inQSProtectedSetup = prior; }
+    unblockProtectedView(self);
+}
 static void qsProtectedLayout(UIView *self, SEL cmd) {
-    if (oldProtectedLayout) ((void(*)(id, SEL))oldProtectedLayout)(self, cmd);
-    if (!RSOn(@"qsAllowScreenshot")) return;
-    Ivar tfIvar = class_getInstanceVariable(object_getClass(self), "secureTextField");
-    if (tfIvar) {
-        ptrdiff_t off = ivar_getOffset(tfIvar);
-        if (off >= 8 && off <= 0x100 && (off % sizeof(void *)) == 0) {
-            void *raw = *(void **)((uint8_t *)(__bridge void *)self + off);
-            id candidate = (__bridge id)raw;
-            if ([candidate isKindOfClass:UITextField.class] && ((UITextField *)candidate).isSecureTextEntry)
-                ((UITextField *)candidate).secureTextEntry = NO;
-        }
+    BOOL prior = inQSProtectedSetup;
+    inQSProtectedSetup = YES;
+    @try { if (oldProtectedLayout) ((void(*)(id, SEL))oldProtectedLayout)(self, cmd); }
+    @finally { inQSProtectedSetup = prior; }
+    unblockProtectedView(self);
+}
+
+static __attribute__((ns_returns_retained)) id qsEduInitMedia(__attribute__((ns_consumed)) id self, SEL cmd, id mediaManager) {
+    UIView *v = ((QSInit1Fn)oldEduInitMedia)(self, cmd, mediaManager);
+    if (v && RSOn(@"qsAllowScreenshot")) {
+        v.hidden = YES;
+        v.alpha = 0;
+        v.userInteractionEnabled = NO;
     }
-    disableSecureFieldsInView(self, 0);
+    return v;
+}
+static __attribute__((ns_returns_retained)) id qsEduInitFrame(__attribute__((ns_consumed)) id self, SEL cmd, CGRect frame) {
+    UIView *v = ((QSInitFrameFn)oldEduInitFrame)(self, cmd, frame);
+    if (v && RSOn(@"qsAllowScreenshot")) {
+        v.hidden = YES;
+        v.alpha = 0;
+        v.userInteractionEnabled = NO;
+    }
+    return v;
+}
+
+static IMP lookupMapIMP(NSMapTable<Class, NSValue *> *map, id obj) {
+    Class c = object_getClass(obj);
+    while (c) {
+        NSValue *v = [map objectForKey:c];
+        if (v) return (IMP)v.pointerValue;
+        c = class_getSuperclass(c);
+    }
+    return NULL;
+}
+static void qsViewerAppear(UIViewController *vc, SEL cmd, BOOL animated) {
+    IMP orig = lookupMapIMP(viewerAppearMap, vc);
+    if (orig) ((void(*)(id, SEL, BOOL))orig)(vc, cmd, animated);
+    if (activeQSViewers && vc) [activeQSViewers addObject:vc];
+    if (RSOn(@"qsAllowScreenshot") && vc.viewIfLoaded) unblockViewTree(vc.viewIfLoaded, 0);
+}
+static void qsViewerDisappear(UIViewController *vc, SEL cmd, BOOL animated) {
+    if (activeQSViewers && vc) [activeQSViewers removeObject:vc];
+    IMP orig = lookupMapIMP(viewerDisappearMap, vc);
+    if (orig) ((void(*)(id, SEL, BOOL))orig)(vc, cmd, animated);
+}
+
+// Wraps a real AVCapturePhoto so MSGCameraKitNative.PhotoCaptureDelegate and
+// OpticHardwarePhotoCaptureDelegate receive our cropped 1:1 square image
+// while forwarding unrelated metadata/settings selectors to realPhoto.
+@interface RKMockedCapturePhoto : NSObject
+@property(nonatomic,strong) AVCapturePhoto *realPhoto;
+@property(nonatomic,strong) UIImage *image;
+@property(nonatomic,strong) NSData *jpegData;
+@property(nonatomic) CVPixelBufferRef buffer;
+@end
+@implementation RKMockedCapturePhoto
+- (void)dealloc { if (_buffer) CFRelease(_buffer); }
+- (NSData *)fileDataRepresentation {
+    if (!_jpegData && _image) _jpegData = UIImageJPEGRepresentation(_image, 0.94);
+    return _jpegData;
+}
+- (NSData *)fileDataRepresentationWithCustomizer:(id)customizer {
+    return [self fileDataRepresentation];
+}
+- (CGImageRef)CGImageRepresentation { return _image.CGImage; }
+- (CGImageRef)previewCGImageRepresentation { return _image.CGImage; }
+- (CVPixelBufferRef)pixelBuffer { return _buffer; }
+- (CVPixelBufferRef)previewPixelBuffer { return _buffer; }
+- (BOOL)isRawPhoto { return NO; }
+- (NSDictionary<NSString *, id> *)metadata {
+    return _realPhoto ? _realPhoto.metadata : @{};
+}
+- (AVCaptureResolvedPhotoSettings *)resolvedSettings {
+    return _realPhoto.resolvedSettings;
+}
+- (CMTime)timestamp {
+    return _realPhoto ? _realPhoto.timestamp : kCMTimeZero;
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return _realPhoto;
+}
+@end
+
+static id wrapCapturedPhoto(AVCapturePhoto *realPhoto) {
+    UIImage *img = activePendingImage(YES);
+    if (!img) return nil;
+    CVPixelBufferRef pb = copyActivePendingBuffer(YES);
+    RKMockedCapturePhoto *mock = [RKMockedCapturePhoto new];
+    mock.realPhoto = realPhoto;
+    mock.image = img;
+    mock.buffer = pb;
+    return mock;
+}
+
+static void qsNativeCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    id mock = wrapCapturedPhoto(photo);
+    if (mock && oldNativeCaptureDelegate) {
+        ((void(*)(id, SEL, id, id, id))oldNativeCaptureDelegate)(self, cmd, output, mock, nil);
+        return;
+    }
+    if (oldNativeCaptureDelegate) ((void(*)(id, SEL, id, id, id))oldNativeCaptureDelegate)(self, cmd, output, photo, error);
+}
+static void qsOpticCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    id mock = wrapCapturedPhoto(photo);
+    if (mock && oldOpticCaptureDelegate) {
+        ((void(*)(id, SEL, id, id, id))oldOpticCaptureDelegate)(self, cmd, output, mock, nil);
+        return;
+    }
+    if (oldOpticCaptureDelegate) ((void(*)(id, SEL, id, id, id))oldOpticCaptureDelegate)(self, cmd, output, photo, error);
 }
 
 static void qsOpticTakePhoto(id self, SEL cmd, void (^completion)(id result, NSError *error)) {
@@ -311,6 +531,19 @@ static id qsSampleBufferImage(id self, SEL cmd) {
     UIImage *img = activePendingImage(YES);
     if (img) return img;
     return oldSampleBufferImage ? ((id(*)(id, SEL))oldSampleBufferImage)(self, cmd) : nil;
+}
+
+static UIControl *findCaptureButton(UIView *view, int depth) {
+    if (!view || depth > 10 || view.hidden) return nil;
+    if ([view isKindOfClass:UIControl.class] &&
+        [view.accessibilityIdentifier isEqualToString:@"quicksnap-camera-capture-button"]) {
+        return (UIControl *)view;
+    }
+    for (UIView *sub in view.subviews) {
+        UIControl *found = findCaptureButton(sub, depth + 1);
+        if (found) return found;
+    }
+    return nil;
 }
 
 @interface RSQuicksnapCropViewController : UIViewController <UIScrollViewDelegate>
@@ -502,20 +735,25 @@ static id qsSampleBufferImage(id self, SEL cmd) {
                     }
                     uint64_t gen = armPendingMedia(cropped, pb);
                     CFRelease(pb);
-                    if (RKMatch(host, "handleUpdatedLayoutCaptureButtonTap", "v16@0:8")) {
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (RKMatch(host, "handleUpdatedLayoutCaptureButtonTap", "v16@0:8")) {
                             ((void(*)(id, SEL))objc_msgSend)(host, sel_registerName("handleUpdatedLayoutCaptureButtonTap"));
-                        });
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                            if (isPendingUnconsumed(gen)) {
-                                clearPendingMedia();
-                                RSNotice(@"Chưa chèn được ảnh (Quicksnap có thể đang dùng nhánh camera khác hoặc chưa sẵn sàng).");
-                            }
-                        });
-                    } else {
-                        clearPendingMedia();
-                        RSNotice(@"Phiên bản Facebook này chưa hỗ trợ kích hoạt chụp tự động.");
-                    }
+                        } else {
+                            UIControl *btn = findCaptureButton(host.viewIfLoaded, 0);
+                            if (btn) [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        }
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (!isPendingUnconsumed(gen)) return;
+                        UIControl *btn = findCaptureButton(host.viewIfLoaded, 0);
+                        if (btn) [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4000 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (isPendingUnconsumed(gen)) {
+                            clearPendingMedia();
+                            RSNotice(@"Chưa chèn được ảnh (hãy thử bấm nút chụp thủ công trong 10 giây sau khi chọn ảnh hoặc kiểm tra quyền Camera).");
+                        }
+                    });
                 };
                 [weakVC presentViewController:cropVC animated:YES completion:nil];
             });
@@ -577,14 +815,48 @@ static void installQuicksnapHooksIfNeeded(void) {
         return;
     }
     atomic_store(&qsHooksInstalled, true);
+
     Class gatingMeta = object_getClass(gating);
     RKReplace(gatingMeta, "isScreenCaptureProtectionEnabledWithMailbox:", "B24@0:8@16",
         (IMP)qsProtectEnabled, &oldProtectEnabled);
     RKReplace(gatingMeta, "isScreenCaptureProtectionForcedForInternalBuildsWithMailbox:", "B24@0:8@16",
         (IMP)qsProtectForced, &oldProtectForced);
+
     Class protectedView = objc_getClass("_TtC35MSGQuicksnapScreenCaptureProtection38MSGQuicksnapScreenCaptureProtectedView");
+    RKReplace(protectedView, "initWithMailbox:", "@24@0:8@16", (IMP)qsProtectedInitMB, &oldProtectedInitMB);
+    RKReplace(protectedView, "initWithMailbox:includeEducationView:mediaManager:", "@36@0:8@16B24@28",
+        (IMP)qsProtectedInitFull, &oldProtectedInitFull);
+    RKReplace(protectedView, "setCanvasView:", "v24@0:8@16", (IMP)qsProtectedSetCanvas, &oldProtectedSetCanvas);
     RKReplace(protectedView, "isProtectionActive", "B16@0:8", (IMP)qsIsProtected, &oldIsProtected);
     RKReplace(protectedView, "layoutSubviews", "v16@0:8", (IMP)qsProtectedLayout, &oldProtectedLayout);
+
+    Class eduView = objc_getClass("_TtC35MSGQuicksnapScreenCaptureProtection48MSGQuicksnapScreenCaptureProtectionEducationView");
+    RKReplace(eduView, "initWithMediaManager:", "@24@0:8@16", (IMP)qsEduInitMedia, &oldEduInitMedia);
+    RKReplace(eduView, "initWithFrame:", "@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", (IMP)qsEduInitFrame, &oldEduInitFrame);
+
+    NSPointerFunctionsOptions ko = NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality;
+    viewerAppearMap = [NSMapTable mapTableWithKeyOptions:ko valueOptions:NSPointerFunctionsStrongMemory];
+    viewerDisappearMap = [NSMapTable mapTableWithKeyOptions:ko valueOptions:NSPointerFunctionsStrongMemory];
+    NSArray<NSString *> *viewerNames = @[
+        @"_TtC21MSGQuicksnapContainer35MSGQuicksnapContainerViewController",
+        @"_TtC32MSGQuicksnapViewerPileController39MSGQuicksnapSpatialViewerViewController",
+        @"_TtC23MSGQuicksnapViewerSwift32MSGQuicksnapViewerViewController",
+        @"_TtC27MSGQuicksnapArchiveKitSwift39MSGQuicksnapArchiveViewerViewController",
+        @"_TtC32MSGQuicksnapViewerPileController31LSQuicksnapViewerPileController"
+    ];
+    for (NSString *nm in viewerNames) {
+        Class cls = objc_getClass(nm.UTF8String);
+        if (!cls) continue;
+        IMP saved = NULL;
+        if (RKReplace(cls, "viewDidAppear:", "v20@0:8B16", (IMP)qsViewerAppear, &saved) && saved)
+            [viewerAppearMap setObject:[NSValue valueWithPointer:saved] forKey:cls];
+        saved = NULL;
+        if (RKReplace(cls, "viewDidDisappear:", "v20@0:8B16", (IMP)qsViewerDisappear, &saved) && saved) {
+            [viewerDisappearMap setObject:[NSValue valueWithPointer:saved] forKey:cls];
+        } else if (RKReplace(cls, "viewWillDisappear:", "v20@0:8B16", (IMP)qsViewerDisappear, &saved) && saved) {
+            [viewerDisappearMap setObject:[NSValue valueWithPointer:saved] forKey:cls];
+        }
+    }
 
     Class creationVC = objc_getClass("_TtC28MSGQuicksnapCreationKitSwift39MSGQuicksnapCreationViewControllerSwift");
     RKReplace(creationVC, "viewDidAppear:", "v20@0:8B16", (IMP)qsCreationAppear, &oldCreationAppear);
@@ -608,6 +880,13 @@ static void installQuicksnapHooksIfNeeded(void) {
     RKReplace(photoResult, "image", "@16@0:8", (IMP)qsPhotoResultImage, &oldPhotoResultImage);
     Class sampleBuf = objc_getClass("_TtC14MSGCameraOptic20IGCameraSampleBuffer");
     RKReplace(sampleBuf, "image", "@16@0:8", (IMP)qsSampleBufferImage, &oldSampleBufferImage);
+
+    Class nativeDel = objc_getClass("_TtC18MSGCameraKitNativeP33_C4BFC000EE2DB3D7490FD296E46EA9A720PhotoCaptureDelegate");
+    RKReplace(nativeDel, "captureOutput:didFinishProcessingPhoto:error:", "v40@0:8@16@24@32",
+        (IMP)qsNativeCaptureOutput, &oldNativeCaptureDelegate);
+    Class opticDel = objc_getClass("_TtC20OpticHardwareSession33OpticHardwarePhotoCaptureDelegate");
+    RKReplace(opticDel, "captureOutput:didFinishProcessingPhoto:error:", "v40@0:8@16@24@32",
+        (IMP)qsOpticCaptureOutput, &oldOpticCaptureDelegate);
 }
 
 static void onImageAdded(const struct mach_header *mh, intptr_t slide) {
@@ -623,6 +902,24 @@ static void onImageAdded(const struct mach_header *mh, intptr_t slide) {
 }
 
 void RSInstallQuicksnap(void) {
+    if (!globalHooksInstalled) {
+        globalHooksInstalled = YES;
+        activeQSViewers = NSHashTable.weakObjectsHashTable;
+        RKReplace(UITextField.class, "setSecureTextEntry:", "v20@0:8B16",
+            (IMP)qsTFSetSecure, &oldTFSetSecure);
+        RKReplace(NSNotificationCenter.class, "postNotificationName:object:userInfo:", "v40@0:8@16@24@32",
+            (IMP)qsNCPost, &oldNCPost);
+        RKReplace(NSNotificationCenter.class, "postNotification:", "v24@0:8@16",
+            (IMP)qsNCPostNote, &oldNCPostNote);
+        [NSNotificationCenter.defaultCenter addObserverForName:NSBundleDidLoadNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+            installQuicksnapHooksIfNeeded();
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+            installQuicksnapHooksIfNeeded();
+        }];
+    }
     if (objc_getClass("_TtC18MSGQuicksnapGating18MSGQuicksnapGating")) {
         installQuicksnapHooksIfNeeded();
         return;
