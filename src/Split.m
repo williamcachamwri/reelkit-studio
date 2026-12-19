@@ -23,7 +23,7 @@ static id field(id obj, const char *name) {
     return RKMatch(obj, name, "@16@0:8") ? ((id(*)(id, SEL))objc_msgSend)(obj, sel_registerName(name)) : nil;
 }
 static BOOL viewContainsClass(UIViewController *vc, Class target, int depth) {
-    if (!vc || !target || depth > 12) return NO;
+    if (!vc || !target || depth > 16) return NO;
     if ([vc isKindOfClass:target]) return YES;
     for (UIViewController *child in vc.childViewControllers) {
         if (viewContainsClass(child, target, depth + 1)) return YES;
@@ -41,9 +41,11 @@ static int classifyTabVC(UIViewController *vc) {
     if (!vc) return 0;
     UIViewController *root = tabRoot(vc);
     Class homeCls = objc_getClass("FBNewsFeedViewController");
+    Class homeBoxCls = objc_getClass("FBNewsFeedViewControllerContainer");
     Class reelsCls = objc_getClass("FBVideoHomeUnifiedPlayerViewController");
-    BOOL isHome = viewContainsClass(root, homeCls, 0);
-    BOOL isReels = viewContainsClass(root, reelsCls, 0);
+    Class videoCls = objc_getClass("FBVideoHomeViewController");
+    BOOL isHome = viewContainsClass(root, homeCls, 0) || viewContainsClass(root, homeBoxCls, 0);
+    BOOL isReels = viewContainsClass(root, reelsCls, 0) || viewContainsClass(root, videoCls, 0);
     if (isHome && !isReels) return 1;
     if (isReels && !isHome) return 2;
     return 0;
@@ -63,11 +65,11 @@ static id sectionManagerFromHost(UIViewController *host) {
     }
     return nil;
 }
-static void fillTabsFromSectionManager(UIViewController *host) {
+static NSUInteger fillTabsFromSectionManager(UIViewController *host) {
     id mgr = sectionManagerFromHost(host);
-    if (!mgr) return;
+    if (!mgr) return 0;
     NSArray *tabs = field(mgr, "availableTabs") ?: field(mgr, "tabs");
-    if (![tabs isKindOfClass:NSArray.class]) return;
+    if (![tabs isKindOfClass:NSArray.class]) return 0;
     id defTab = field(mgr, "defaultTab");
     if (!cachedHomeVC && defTab && RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) {
         NSArray *vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), defTab);
@@ -77,13 +79,21 @@ static void fillTabsFromSectionManager(UIViewController *host) {
         }
     }
     for (id item in tabs) {
-        if (!RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) break;
-        NSArray *vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), item);
-        if (![vcs isKindOfClass:NSArray.class]) continue;
-        for (id cand in vcs) {
+        if (RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) {
+            NSArray *vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), item);
+            if ([vcs isKindOfClass:NSArray.class]) {
+                for (id cand in vcs) {
+                    if ([cand isKindOfClass:UIViewController.class]) rememberTabVC(cand);
+                }
+            }
+        }
+        id bid = field(item, "bookmarkID");
+        if (bid && RKMatch(mgr, "viewControllerForBookmark:", "@24@0:8@16")) {
+            id cand = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllerForBookmark:"), bid);
             if ([cand isKindOfClass:UIViewController.class]) rememberTabVC(cand);
         }
     }
+    return tabs.count;
 }
 static UIWindow *activeKeyWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -96,7 +106,7 @@ static UIWindow *activeKeyWindow(void) {
     return nil;
 }
 static UIViewController *findTabHost(UIViewController *root, int depth) {
-    if (!root || depth > 12) return nil;
+    if (!root || depth > 16) return nil;
     Class cls = objc_getClass("FBTabBarAndContentViewController");
     if (cls && [root isKindOfClass:cls]) return root;
     for (UIViewController *child in root.childViewControllers) {
@@ -480,25 +490,24 @@ void RSPresentSplit(void) {
     cachedTabHost = host;
     UIViewController *origContent = field(host, "contentViewController");
     if (origContent) rememberTabVC(origContent);
-    if (!cachedHomeVC || !cachedReelsVC) fillTabsFromSectionManager(host);
+    NSUInteger tabCount = 0;
+    if (!cachedHomeVC || !cachedReelsVC) tabCount = fillTabsFromSectionManager(host);
 
     UIViewController *home = cachedHomeVC;
     UIViewController *reels = cachedReelsVC;
     if (!home) {
-        RSNotice(@"Hãy mở tab Trang chủ một lần rồi bật chia đôi.");
+        RSNotice([NSString stringWithFormat:@"Chưa lấy được tab Trang chủ (%lu tab). Hãy mở Trang chủ 1 lần rồi thử lại.", (unsigned long)tabCount]);
         return;
     }
     if (!reels) {
-        RSNotice(@"Hãy mở tab Reels một lần để tải trang Reels rồi bật chia đôi.");
+        RSNotice([NSString stringWithFormat:@"Chưa lấy được tab Reels (%lu tab). Hãy mở tab Reels 1 lần rồi thử lại.", (unsigned long)tabCount]);
         return;
     }
     if (home == reels) {
         RSNotice(@"Không tách được riêng hai tab Home và Reels.");
         return;
     }
-    UIViewController *presenter = host;
-    while (presenter.presentedViewController) presenter = presenter.presentedViewController;
-    if (presenter != host && presenter.presentingViewController) {
+    if (host.presentedViewController) {
         RSNotice(@"Đóng cửa sổ đang mở rồi thử lại chia đôi.");
         return;
     }
