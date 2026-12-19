@@ -268,6 +268,14 @@ void RSNotice(NSString *message) {
             @[@"keepReels",@"Chống tự làm mới Reels",@"pause.rectangle"],
             @[@"split",@"Chia đôi Home và Reels",@"rectangle.split.1x2"],
             @[@"splitButton",@"Hiện nút chia đôi trên Reels",@"rectangle.split.1x2.fill"]]],
+        @[@"Đạn mạc (Danmaku)",
+          @"Hiển thị bình luận thật bay ngang màn hình Reels kiểu Bilibili/Douyin. Mở mục bình luận của Reel để nạp thêm danh sách.",@[
+            @[@"danmaku",@"Bật đạn mạc trên Reels",@"text.bubble"],
+            @[@"danmakuRegion",@"Vùng hiển thị",@"rectangle.topthird.inset.filled"],
+            @[@"danmakuOpacity",@"Độ mờ",@"circle.lefthalf.filled"],
+            @[@"danmakuSpeed",@"Tốc độ bay",@"hare"],
+            @[@"danmakuFontSize",@"Cỡ chữ",@"textformat.size"],
+            @[@"danmakuAuthor",@"Hiện tên người bình luận",@"person.text.rectangle"]]],
         @[@"Bảng tin và quảng cáo",
           @"Áp dụng cho nội dung tải tiếp theo. Bạn vẫn có thể kéo xuống để làm mới.",@[
             @[@"keepFeed",@"Giữ vị trí Bảng tin",@"list.bullet.rectangle"],
@@ -342,7 +350,8 @@ void RSNotice(NSString *message) {
     cell.iconView.tintColor=RSFBText();
     cell.titleLabel.text=title;
     cell.titleLabel.textColor=RSFBText();
-    BOOL isNav=[@[@"speed",@"timer",@"order",@"history",@"open",@"resetTile",@"split"] containsObject:key];
+    BOOL isNav=[@[@"speed",@"timer",@"order",@"history",@"open",@"resetTile",@"split",
+                  @"danmakuRegion",@"danmakuOpacity",@"danmakuSpeed",@"danmakuFontSize"] containsObject:key];
     cell.toggle.hidden=isNav;
     cell.valueLabel.hidden=YES;
     if (isNav) {
@@ -352,6 +361,19 @@ void RSNotice(NSString *message) {
             cell.valueLabel.hidden=NO;
         } else if ([key isEqual:@"timer"]) {
             cell.valueLabel.text=RSNumber(key)>0?[NSString stringWithFormat:@"%g phút",RSNumber(key)]:@"Tắt";
+            cell.valueLabel.hidden=NO;
+        } else if ([key isEqual:@"danmakuRegion"]) {
+            int r=(int)llround(RSNumber(key));
+            cell.valueLabel.text=r==1?@"Nửa trên":(r==2?@"Toàn màn":@"1/3 trên");
+            cell.valueLabel.hidden=NO;
+        } else if ([key isEqual:@"danmakuOpacity"]) {
+            cell.valueLabel.text=[NSString stringWithFormat:@"%d%%",(int)llround(RSNumber(key)*100)];
+            cell.valueLabel.hidden=NO;
+        } else if ([key isEqual:@"danmakuSpeed"]) {
+            cell.valueLabel.text=[NSString stringWithFormat:@"%g×",RSNumber(key)];
+            cell.valueLabel.hidden=NO;
+        } else if ([key isEqual:@"danmakuFontSize"]) {
+            cell.valueLabel.text=[NSString stringWithFormat:@"%g pt",RSNumber(key)];
             cell.valueLabel.hidden=NO;
         }
     } else {
@@ -393,22 +415,44 @@ void RSNotice(NSString *message) {
         return;
     }
     BOOL speed=[key isEqual:@"speed"];
-    if (!speed && ![key isEqual:@"timer"]) return;
-    NSArray<NSNumber *> *values=speed?@[@0.5,@0.75,@1,@1.25,@1.5,@1.75,@2,@2.5,@3]:@[@0,@5,@10,@15,@20,@30,@45,@60,@90,@120];
-    NSMutableArray<NSString *> *labels=[NSMutableArray arrayWithCapacity:values.count];
-    for (NSNumber *value in values) {
-        [labels addObject:speed?[NSString stringWithFormat:@"%@×",value]:(value.intValue?[NSString stringWithFormat:@"%@ phút",value]:@"Tắt")];
-    }
+    NSArray<NSNumber *> *values=nil;
+    NSMutableArray<NSString *> *labels=[NSMutableArray array];
+    NSString *sub=nil;
+    if (speed) {
+        values=@[@0.5,@0.75,@1,@1.25,@1.5,@1.75,@2,@2.5,@3];
+        for (NSNumber *v in values) [labels addObject:[NSString stringWithFormat:@"%@×",v]];
+        sub=@"Áp dụng ngay khi đang xem Reels và video trên Facebook.";
+    } else if ([key isEqual:@"timer"]) {
+        values=@[@0,@5,@10,@15,@20,@30,@45,@60,@90,@120];
+        for (NSNumber *v in values) [labels addObject:v.intValue?[NSString stringWithFormat:@"%@ phút",v]:@"Tắt"];
+        sub=@"Tự động tạm dừng cả Reels và cửa sổ nhỏ khi hết giờ.";
+    } else if ([key isEqual:@"danmakuRegion"]) {
+        values=@[@0,@1,@2];
+        [labels addObjectsFromArray:@[@"1/3 trên",@"Nửa trên",@"Toàn màn hình"]];
+        sub=@"Chọn khu vực màn hình cho đạn mạc chạy ngang.";
+    } else if ([key isEqual:@"danmakuOpacity"]) {
+        values=@[@0.4,@0.6,@0.75,@0.88,@1.0];
+        for (NSNumber *v in values) [labels addObject:[NSString stringWithFormat:@"%d%%",(int)llround(v.doubleValue*100)]];
+        sub=@"Giảm độ mờ để ít che nội dung video.";
+    } else if ([key isEqual:@"danmakuSpeed"]) {
+        values=@[@0.6,@0.8,@1.0,@1.25,@1.5,@1.8];
+        for (NSNumber *v in values) [labels addObject:[NSString stringWithFormat:@"%@×",v]];
+        sub=@"Điều chỉnh tốc độ bình luận bay từ phải sang trái.";
+    } else if ([key isEqual:@"danmakuFontSize"]) {
+        values=@[@13,@15,@17,@19,@21];
+        for (NSNumber *v in values) [labels addObject:[NSString stringWithFormat:@"%@ pt",v]];
+        sub=@"Cỡ chữ bình luận hiển thị trên video.";
+    } else return;
     RSChoiceViewController *picker=[[RSChoiceViewController alloc] initWithStyle:UITableViewStyleGrouped];
     picker.title=row[1];
     picker.headerTitle=row[1];
-    picker.headerSubtitle=speed?@"Áp dụng ngay khi đang xem Reels và video trên Facebook.":@"Tự động tạm dừng cả Reels và cửa sổ nhỏ khi hết giờ.";
+    picker.headerSubtitle=sub;
     picker.values=values;
     picker.labels=labels;
     picker.selected=@(RSNumber(key));
     picker.onPick=^(NSNumber *value){
         RSSet(key,value);
-        if (!speed) RSSleepReset();
+        if ([key isEqual:@"timer"]) RSSleepReset();
     };
     [self.navigationController pushViewController:picker animated:YES];
 }
