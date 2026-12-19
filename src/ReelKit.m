@@ -395,14 +395,27 @@ BOOL RKFallbackPiPIsActive(void) {
     if (next) {
         RSDanmakuTriggerFetchForCurrent();
         NSUInteger count=RSDanmakuCountForCurrent();
-        notifyUser(sender.superview,count>0
-            ?[NSString stringWithFormat:@"Đã bật đạn mạc (%lu bình luận).", (unsigned long)count]
-            :@"Đã bật đạn mạc. Mở mục bình luận của Reel nếu chưa thấy chữ bay.");
+        if (count>0) {
+            notifyUser(sender.superview,[NSString stringWithFormat:@"Đã bật đạn mạc (%lu bình luận).", (unsigned long)count]);
+        } else if (RSDanmakuIsFetchingCurrent()) {
+            notifyUser(sender.superview,@"Đã bật đạn mạc — đang tải bình luận cho Reel này…");
+        } else {
+            notifyUser(sender.superview,@"Đã bật đạn mạc. Chưa có bình luận — thử mở mục bình luận của Reel.");
+        }
     } else {
         notifyUser(sender.superview,@"Đã tắt đạn mạc.");
     }
 }
 @end
+void RSBringOverlayButtonsToFront(UIViewController *vc) {
+    UIView *view=vc.viewIfLoaded;
+    if (!view) return;
+    const void *keys[]={&buttonKey,&clearButtonKey,&danmakuButtonKey,&dlButtonKey,&cfgButtonKey,&splitButtonKey};
+    for (size_t i=0;i<sizeof(keys)/sizeof(keys[0]);i++) {
+        UIView *b=objc_getAssociatedObject(vc,keys[i]);
+        if (b && b.superview==view) [view bringSubviewToFront:b];
+    }
+}
 static void applyOverlayStyle(UIViewController *vc) {
     if (!vc) return;
     BOOL clean=RSOn(@"cleanReels");
@@ -518,6 +531,7 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
         objc_setAssociatedObject(vc,&splitButtonKey,sp,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     applyOverlayStyle(vc);
+    RSBringOverlayButtonsToFront(vc);
 }
 static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerSaveBeforeHide(vc);
