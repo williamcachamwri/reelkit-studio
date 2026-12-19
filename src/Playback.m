@@ -103,26 +103,63 @@ static RSPlaybackSession *state(UIViewController *vc){
         changeRate(p,speed);
     } else if (changed) self.lastRate=speed;
 }
-- (void)save {
-    if (![self matches] || !RSOn(@"resume") || !canChange(self.player)) return;
-    double t=number(self.player,"currentVideoTime");
-    if (!isfinite(t) || t<1 || self.returning) return;
+static NSArray<NSString *> *urlStringsFromURLs(NSArray<NSURL *> *urls) {
+    NSMutableArray<NSString *> *out=[NSMutableArray array];
+    for (NSURL *u in urls) {
+        if ([u isKindOfClass:NSURL.class] && [u.scheme.lowercaseString isEqual:@"https"] && u.absoluteString.length) {
+            if (![out containsObject:u.absoluteString]) [out addObject:u.absoluteString];
+            if (out.count>=4) break;
+        }
+    }
+    return out;
+}
+static NSArray<NSURL *> *urlsFromEntry(NSDictionary *entry) {
+    NSArray *raw=entry[@"urls"];
+    NSMutableArray<NSURL *> *out=[NSMutableArray array];
+    if (![raw isKindOfClass:NSArray.class]) return out;
+    for (id item in raw) {
+        if (![item isKindOfClass:NSString.class]) continue;
+        NSURL *u=[NSURL URLWithString:item];
+        if (u && [u.scheme.lowercaseString isEqual:@"https"] && u.host.length) [out addObject:u];
+    }
+    return out;
+}
+static void updateHistoryEntry(NSString *clip, double seconds, NSArray<NSURL *> *freshURLs) {
+    if (!clip.length || !isfinite(seconds) || seconds<0) return;
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-    NSDictionary *entry=@{@"id":self.clip,@"seconds":@(t)};
-    [defaults setObject:entry forKey:savedKey];
     NSArray *existing=[defaults arrayForKey:historyKey];
+    NSArray<NSString *> *savedURLs=urlStringsFromURLs(freshURLs);
+    if (!savedURLs.count && [existing isKindOfClass:NSArray.class]) {
+        for (NSDictionary *item in existing) {
+            if ([item isKindOfClass:NSDictionary.class] && [item[@"id"] isEqual:clip]) {
+                NSArray *old=item[@"urls"];
+                if ([old isKindOfClass:NSArray.class] && old.count) savedURLs=old;
+                break;
+            }
+        }
+    }
+    NSMutableDictionary *entry=[@{@"id":clip,@"seconds":@(seconds),@"at":@((long long)NSDate.date.timeIntervalSince1970)} mutableCopy];
+    if (savedURLs.count) entry[@"urls"]=savedURLs;
     NSMutableArray *updated=[NSMutableArray arrayWithCapacity:maxHistory];
-    [updated addObject:@{@"id":self.clip,@"seconds":@(t),@"at":@((long long)NSDate.date.timeIntervalSince1970)}];
+    [updated addObject:entry];
     if ([existing isKindOfClass:NSArray.class]) {
         for (NSDictionary *item in existing) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
             NSString *itemID=item[@"id"];
-            if (![itemID isKindOfClass:NSString.class] || [itemID isEqual:self.clip]) continue;
+            if (![itemID isKindOfClass:NSString.class] || [itemID isEqual:clip]) continue;
             [updated addObject:item];
             if (updated.count>=maxHistory) break;
         }
     }
     [defaults setObject:updated forKey:historyKey];
+}
+- (void)save {
+    if (![self matches] || !RSOn(@"resume") || !canChange(self.player)) return;
+    double t=number(self.player,"currentVideoTime");
+    if (!isfinite(t) || t<1 || self.returning) return;
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    [defaults setObject:@{@"id":self.clip,@"seconds":@(t)} forKey:savedKey];
+    updateHistoryEntry(self.clip,t,RKExtractReelURLs(self.player));
     self.lastWrite=clockNow();
 }
 - (void)advance:(id)p {
@@ -185,6 +222,405 @@ void RSOpenReel(NSString *videoID, double seconds) {
 static void openHistoryReel(NSString *videoID, double seconds) {
     RKMarkHistoryLaunch(videoID);
     RSOpenReel(videoID,seconds);
+}
+
+@interface RSHistoryPlayerViewController : UIViewController
+@property(nonatomic,copy) NSString *clip;
+@property(nonatomic,copy) NSArray<NSURL *> *urls;
+@property(nonatomic) double startTime;
+@property(nonatomic) BOOL startMuted;
+@property(nonatomic,strong) AVPlayer *player;
+@property(nonatomic,strong) AVPlayerLayer *playerLayer;
+@property(nonatomic,strong) UIView *controlsOverlay;
+@property(nonatomic,strong) UIActivityIndicatorView *spinner;
+@property(nonatomic,strong) UIButton *playPauseBtn;
+@property(nonatomic,strong) UIButton *muteBtn;
+@property(nonatomic,strong) UISlider *scrubber;
+@property(nonatomic,strong) UILabel *timeLabel;
+@property(nonatomic,strong) UILabel *errorLabel;
+@property(nonatomic,strong) UIButton *openFBButton;
+@property(nonatomic,strong) NSTimer *tickTimer;
+@property(nonatomic,strong) NSTimer *hideTimer;
+@property(nonatomic) NSUInteger urlIndex;
+@property(nonatomic) double position;
+@property(nonatomic) double startedAt;
+@property(nonatomic) BOOL ready,seeking,pausedByUser,muted,controlsVisible,scrubbing,failedAll,handedToMini;
+@end
+@implementation RSHistoryPlayerViewController
+- (void)dealloc {
+    [self.tickTimer invalidate];
+    [self.hideTimer invalidate];
+    [self.player pause];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor=UIColor.blackColor;
+    self.muted=self.startMuted;
+    self.position=MAX(0,self.startTime);
+
+    AVAudioSession *audio=AVAudioSession.sharedInstance;
+    [audio setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:nil];
+    [audio setActive:YES error:nil];
+
+    self.playerLayer=[AVPlayerLayer layer];
+    self.playerLayer.videoGravity=AVLayerVideoGravityResizeAspect;
+    self.playerLayer.frame=self.view.bounds;
+    [self.view.layer addSublayer:self.playerLayer];
+
+    self.spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    self.spinner.color=UIColor.whiteColor;
+    self.spinner.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:self.spinner];
+
+    self.controlsOverlay=[UIView new];
+    self.controlsOverlay.backgroundColor=[UIColor colorWithWhite:0 alpha:0.28];
+    self.controlsOverlay.translatesAutoresizingMaskIntoConstraints=NO;
+    self.controlsOverlay.alpha=0;
+    [self.view addSubview:self.controlsOverlay];
+
+    UIImageSymbolConfiguration *topCfg=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium];
+    UIButton *back=[UIButton buttonWithType:UIButtonTypeSystem];
+    [back setImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:topCfg] forState:UIControlStateNormal];
+    back.tintColor=UIColor.whiteColor;
+    back.backgroundColor=[UIColor colorWithWhite:0 alpha:0.48];
+    back.layer.cornerRadius=20;
+    back.accessibilityLabel=@"Quay lại";
+    back.translatesAutoresizingMaskIntoConstraints=NO;
+    [back addTarget:self action:@selector(closeToMini) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:back];
+
+    UIButton *menuBtn=[UIButton buttonWithType:UIButtonTypeSystem];
+    [menuBtn setImage:[UIImage systemImageNamed:@"ellipsis" withConfiguration:topCfg] forState:UIControlStateNormal];
+    menuBtn.tintColor=UIColor.whiteColor;
+    menuBtn.backgroundColor=[UIColor colorWithWhite:0 alpha:0.48];
+    menuBtn.layer.cornerRadius=20;
+    menuBtn.accessibilityLabel=@"Tùy chọn";
+    menuBtn.showsMenuAsPrimaryAction=YES;
+    menuBtn.translatesAutoresizingMaskIntoConstraints=NO;
+    __weak typeof(self) weakSelf=self;
+    UIAction *openInFB=[UIAction actionWithTitle:@"Mở trong Facebook" image:[UIImage systemImageNamed:@"arrow.up.right.square"] identifier:nil handler:^(UIAction *a){
+        [weakSelf openInFacebook];
+    }];
+    UIAction *miniNow=[UIAction actionWithTitle:@"Thu nhỏ ngay" image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction *a){
+        [weakSelf closeToMini];
+    }];
+    menuBtn.menu=[UIMenu menuWithTitle:[NSString stringWithFormat:@"Reel %@",self.clip] children:@[miniNow,openInFB]];
+    [self.view addSubview:menuBtn];
+
+    UIButton *titleBadge=[UIButton buttonWithType:UIButtonTypeCustom];
+    [titleBadge setTitle:@"Lịch sử Reel" forState:UIControlStateNormal];
+    [titleBadge setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    titleBadge.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    titleBadge.userInteractionEnabled=NO;
+    titleBadge.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:titleBadge];
+
+    self.playPauseBtn=[self roundControl:@"pause.fill" size:58 action:@selector(togglePlay)];
+    UIButton *rewind=[self roundControl:@"gobackward.10" size:46 action:@selector(seekBack10)];
+    UIButton *forward=[self roundControl:@"goforward.10" size:46 action:@selector(seekForward10)];
+    [self.controlsOverlay addSubview:rewind];
+    [self.controlsOverlay addSubview:self.playPauseBtn];
+    [self.controlsOverlay addSubview:forward];
+
+    self.muteBtn=[self roundControl:self.muted?@"speaker.slash.fill":@"speaker.wave.2.fill" size:38 action:@selector(toggleMute)];
+    [self.controlsOverlay addSubview:self.muteBtn];
+
+    self.timeLabel=[UILabel new];
+    self.timeLabel.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    self.timeLabel.textColor=UIColor.whiteColor;
+    self.timeLabel.text=@"0:00 / 0:00";
+    self.timeLabel.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.controlsOverlay addSubview:self.timeLabel];
+
+    self.scrubber=[UISlider new];
+    self.scrubber.minimumTrackTintColor=UIColor.whiteColor;
+    self.scrubber.maximumTrackTintColor=[UIColor colorWithWhite:1 alpha:0.35];
+    self.scrubber.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.scrubber addTarget:self action:@selector(scrubBegin) forControlEvents:UIControlEventTouchDown];
+    [self.scrubber addTarget:self action:@selector(scrubChanged) forControlEvents:UIControlEventValueChanged];
+    [self.scrubber addTarget:self action:@selector(scrubEnd) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
+    [self.controlsOverlay addSubview:self.scrubber];
+
+    self.errorLabel=[UILabel new];
+    self.errorLabel.text=@"Liên kết video lịch sử đã hết hạn.\nBạn có thể mở lại trực tiếp trong Facebook.";
+    self.errorLabel.numberOfLines=0;
+    self.errorLabel.textAlignment=NSTextAlignmentCenter;
+    self.errorLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    self.errorLabel.textColor=UIColor.whiteColor;
+    self.errorLabel.hidden=YES;
+    self.errorLabel.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:self.errorLabel];
+
+    UIButtonConfiguration *fbCfg=[UIButtonConfiguration filledButtonConfiguration];
+    fbCfg.title=@"Mở trong Facebook";
+    fbCfg.baseBackgroundColor=[UIColor colorWithRed:.094 green:.467 blue:.949 alpha:1];
+    fbCfg.baseForegroundColor=UIColor.whiteColor;
+    fbCfg.cornerStyle=UIButtonConfigurationCornerStyleCapsule;
+    fbCfg.contentInsets=NSDirectionalEdgeInsetsMake(10,20,10,20);
+    self.openFBButton=[UIButton buttonWithConfiguration:fbCfg primaryAction:nil];
+    self.openFBButton.hidden=YES;
+    self.openFBButton.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.openFBButton addTarget:self action:@selector(openInFacebook) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.openFBButton];
+
+    UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.spinner.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.spinner.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [self.controlsOverlay.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.controlsOverlay.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.controlsOverlay.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.controlsOverlay.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [back.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [back.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10],
+        [back.widthAnchor constraintEqualToConstant:40],
+        [back.heightAnchor constraintEqualToConstant:40],
+        [menuBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [menuBtn.centerYAnchor constraintEqualToAnchor:back.centerYAnchor],
+        [menuBtn.widthAnchor constraintEqualToConstant:40],
+        [menuBtn.heightAnchor constraintEqualToConstant:40],
+        [titleBadge.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [titleBadge.centerYAnchor constraintEqualToAnchor:back.centerYAnchor],
+        [self.playPauseBtn.centerXAnchor constraintEqualToAnchor:self.controlsOverlay.centerXAnchor],
+        [self.playPauseBtn.centerYAnchor constraintEqualToAnchor:self.controlsOverlay.centerYAnchor],
+        [rewind.trailingAnchor constraintEqualToAnchor:self.playPauseBtn.leadingAnchor constant:-28],
+        [rewind.centerYAnchor constraintEqualToAnchor:self.playPauseBtn.centerYAnchor],
+        [forward.leadingAnchor constraintEqualToAnchor:self.playPauseBtn.trailingAnchor constant:28],
+        [forward.centerYAnchor constraintEqualToAnchor:self.playPauseBtn.centerYAnchor],
+        [self.muteBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-18],
+        [self.muteBtn.bottomAnchor constraintEqualToAnchor:self.scrubber.topAnchor constant:-14],
+        [self.timeLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:18],
+        [self.timeLabel.centerYAnchor constraintEqualToAnchor:self.muteBtn.centerYAnchor],
+        [self.scrubber.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:18],
+        [self.scrubber.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-18],
+        [self.scrubber.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20],
+        [self.errorLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.errorLabel.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor constant:-24],
+        [self.errorLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:28],
+        [self.errorLabel.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-28],
+        [self.openFBButton.topAnchor constraintEqualToAnchor:self.errorLabel.bottomAnchor constant:16],
+        [self.openFBButton.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor]]];
+
+    UITapGestureRecognizer *dbl=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+    dbl.numberOfTapsRequired=2;
+    [self.view addGestureRecognizer:dbl];
+    UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleControls)];
+    tap.numberOfTapsRequired=1;
+    [tap requireGestureRecognizerToFail:dbl];
+    [self.view addGestureRecognizer:tap];
+
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(didEnd:) name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
+    [self loadNextURL];
+    self.tickTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t){ [weakSelf tick]; }];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.playerLayer.frame=self.view.bounds;
+}
+- (UIButton *)roundControl:(NSString *)icon size:(CGFloat)size action:(SEL)action {
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:size*0.42 weight:UIImageSymbolWeightMedium];
+    [b setImage:[UIImage systemImageNamed:icon withConfiguration:cfg] forState:UIControlStateNormal];
+    b.tintColor=UIColor.whiteColor;
+    b.backgroundColor=[UIColor colorWithWhite:0 alpha:0.5];
+    b.layer.cornerRadius=size*0.5;
+    b.translatesAutoresizingMaskIntoConstraints=NO;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [NSLayoutConstraint activateConstraints:@[
+        [b.widthAnchor constraintEqualToConstant:size],
+        [b.heightAnchor constraintEqualToConstant:size]]];
+    return b;
+}
+- (void)loadNextURL {
+    if (self.urlIndex>=self.urls.count) {
+        [self.spinner stopAnimating];
+        self.failedAll=YES;
+        self.errorLabel.hidden=NO;
+        self.openFBButton.hidden=NO;
+        return;
+    }
+    self.ready=NO;
+    self.seeking=NO;
+    self.startedAt=clockNow();
+    [self.spinner startAnimating];
+    [self.player pause];
+    self.player=[AVPlayer playerWithURL:self.urls[self.urlIndex++]];
+    self.player.muted=self.muted;
+    self.playerLayer.player=self.player;
+}
+- (void)tick {
+    AVPlayer *p=self.player;
+    AVPlayerItem *item=p.currentItem;
+    if (!p || !item || self.failedAll) return;
+    if (item.status==AVPlayerItemStatusFailed || p.status==AVPlayerStatusFailed ||
+        (!self.ready && clockNow()-self.startedAt>7.5)) {
+        [self loadNextURL];
+        return;
+    }
+    if (item.status!=AVPlayerItemStatusReadyToPlay) return;
+    double len=CMTimeGetSeconds(item.duration);
+    if (!self.ready && !self.seeking) {
+        self.seeking=YES;
+        double target=self.position;
+        if (isfinite(len) && len>0.5 && target>=len) target=0;
+        __weak typeof(self) weak=self;
+        [p seekToTime:CMTimeMakeWithSeconds(target,600) toleranceBefore:CMTimeMake(1,10) toleranceAfter:CMTimeMake(1,10) completionHandler:^(BOOL ok){
+            if (!weak || weak.player!=p) return;
+            weak.seeking=NO;
+            weak.ready=YES;
+            [weak.spinner stopAnimating];
+            double speed=rsSpeed(RSNumber(@"speed"));
+            if (!weak.pausedByUser) [p playImmediatelyAtRate:(float)speed];
+        }];
+        return;
+    }
+    if (self.ready && !self.scrubbing) {
+        double cur=CMTimeGetSeconds(p.currentTime);
+        if (isfinite(cur) && cur>=0) self.position=cur;
+        if (isfinite(len) && len>0) {
+            self.scrubber.value=(float)(self.position/len);
+            int cs=(int)llround(self.position),ls=(int)llround(len);
+            self.timeLabel.text=[NSString stringWithFormat:@"%d:%02d / %d:%02d",cs/60,cs%60,ls/60,ls%60];
+        }
+    }
+}
+- (void)didEnd:(NSNotification *)note {
+    AVPlayer *p=self.player;
+    if (!p || note.object!=p.currentItem || self.pausedByUser) return;
+    __weak typeof(self) weak=self;
+    [p seekToTime:kCMTimeZero completionHandler:^(BOOL ok){
+        if (ok && weak && weak.player==p && !weak.pausedByUser)
+            [p playImmediatelyAtRate:(float)rsSpeed(RSNumber(@"speed"))];
+    }];
+}
+- (void)scheduleHide {
+    [self.hideTimer invalidate];
+    __weak typeof(self) weak=self;
+    self.hideTimer=[NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(NSTimer *t){
+        [weak setControlsShown:NO];
+    }];
+}
+- (void)setControlsShown:(BOOL)shown {
+    self.controlsVisible=shown;
+    [self.hideTimer invalidate];
+    self.hideTimer=nil;
+    if (shown) [self scheduleHide];
+    [UIView animateWithDuration:0.18 animations:^{ self.controlsOverlay.alpha=shown?1:0; }];
+}
+- (void)toggleControls { [self setControlsShown:!self.controlsVisible]; }
+- (void)togglePlay {
+    self.pausedByUser=!self.pausedByUser;
+    if (self.pausedByUser) [self.player pause];
+    else [self.player playImmediatelyAtRate:(float)rsSpeed(RSNumber(@"speed"))];
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightMedium];
+    [self.playPauseBtn setImage:[UIImage systemImageNamed:self.pausedByUser?@"play.fill":@"pause.fill" withConfiguration:cfg] forState:UIControlStateNormal];
+    [self scheduleHide];
+}
+- (void)toggleMute {
+    self.muted=!self.muted;
+    self.player.muted=self.muted;
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium];
+    [self.muteBtn setImage:[UIImage systemImageNamed:self.muted?@"speaker.slash.fill":@"speaker.wave.2.fill" withConfiguration:cfg] forState:UIControlStateNormal];
+    [self scheduleHide];
+}
+- (void)seekBy:(double)delta {
+    AVPlayer *p=self.player;
+    double len=CMTimeGetSeconds(p.currentItem.duration);
+    if (!p || !isfinite(len) || len<=0) return;
+    double target=MAX(0,MIN(MAX(0,len-0.3),self.position+delta));
+    self.position=target;
+    self.scrubber.value=(float)(target/len);
+    [p seekToTime:CMTimeMakeWithSeconds(target,600) toleranceBefore:CMTimeMake(1,10) toleranceAfter:CMTimeMake(1,10)];
+    if (self.controlsVisible) [self scheduleHide];
+}
+- (void)seekBack10 { [self seekBy:-10.0]; }
+- (void)seekForward10 { [self seekBy:10.0]; }
+- (void)handleDoubleTap:(UITapGestureRecognizer *)g {
+    CGFloat w=self.view.bounds.size.width;
+    if (w<120) return;
+    CGFloat ratio=[g locationInView:self.view].x/w;
+    if (ratio<0.30) [self seekBack10];
+    else if (ratio>0.70) [self seekForward10];
+    else [self togglePlay];
+}
+- (void)scrubBegin { self.scrubbing=YES; [self.hideTimer invalidate]; }
+- (void)scrubChanged {
+    double len=CMTimeGetSeconds(self.player.currentItem.duration);
+    if (!isfinite(len) || len<=0) return;
+    double target=self.scrubber.value*len;
+    int cs=(int)llround(target),ls=(int)llround(len);
+    self.timeLabel.text=[NSString stringWithFormat:@"%d:%02d / %d:%02d",cs/60,cs%60,ls/60,ls%60];
+}
+- (void)scrubEnd {
+    double len=CMTimeGetSeconds(self.player.currentItem.duration);
+    if (isfinite(len) && len>0) {
+        double target=self.scrubber.value*len;
+        self.position=target;
+        [self.player seekToTime:CMTimeMakeWithSeconds(target,600) toleranceBefore:CMTimeMake(1,10) toleranceAfter:CMTimeMake(1,10)];
+    }
+    self.scrubbing=NO;
+    if (self.controlsVisible) [self scheduleHide];
+}
+- (void)saveProgress {
+    if (RSOn(@"resume") && self.clip.length && self.position>=1)
+        updateHistoryEntry(self.clip,self.position,self.urls);
+}
+- (void)openInFacebook {
+    [self saveProgress];
+    [self.tickTimer invalidate];
+    [self.hideTimer invalidate];
+    [self.player pause];
+    NSString *clip=self.clip;
+    double pos=self.position;
+    [self dismissViewControllerAnimated:YES completion:^{
+        openHistoryReel(clip,pos);
+    }];
+}
+- (void)closeToMini {
+    if (self.handedToMini) return;
+    self.handedToMini=YES;
+    [self saveProgress];
+    [self.tickTimer invalidate];
+    [self.hideTimer invalidate];
+    [self.player pause];
+    NSString *clip=self.clip;
+    NSArray<NSURL *> *urls=self.urls;
+    double pos=self.position;
+    BOOL muted=self.muted;
+    BOOL floatMini=!self.failedAll && RSOn(@"mini") && urls.count>0;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (floatMini) RKStartHistoryMiniPlayer(clip,urls,pos,muted);
+    }];
+}
+@end
+
+static UIViewController *topPresenter(void) {
+    UIWindow *w=nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (scene.activationState==UISceneActivationStateForegroundActive && [scene isKindOfClass:UIWindowScene.class]) {
+            for (UIWindow *cand in ((UIWindowScene *)scene).windows) {
+                if (cand.isKeyWindow && cand.windowLevel==UIWindowLevelNormal) { w=cand; break; }
+            }
+        }
+        if (w) break;
+    }
+    UIViewController *vc=w.rootViewController;
+    while (vc.presentedViewController) vc=vc.presentedViewController;
+    return vc;
+}
+void RSReopenHistoryEntry(NSString *clip, NSArray<NSURL *> *urls, double seconds, BOOL muted) {
+    if (!clip.length || !urls.count) return;
+    UIViewController *host=topPresenter();
+    if (!host || !host.viewIfLoaded.window) return;
+    RSHistoryPlayerViewController *vc=[RSHistoryPlayerViewController new];
+    vc.clip=clip;
+    vc.urls=urls;
+    vc.startTime=seconds;
+    vc.startMuted=muted;
+    vc.modalPresentationStyle=UIModalPresentationFullScreen;
+    [host presentViewController:vc animated:YES completion:nil];
 }
 void RSOpenLast(void) {
     if (!RSOn(@"resume")) {RSNotice(@"Hãy bật Ghi nhớ Reel trước.");return;}
@@ -304,12 +740,14 @@ void RSOpenLast(void) {
     double at=[entry[@"at"] doubleValue];
     NSString *whenText=at>0 ? [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:at]
         dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle] : @"";
+    BOOL hasDirect=urlsFromEntry(entry).count>0;
     UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
-    cell.iconView.image=[UIImage systemImageNamed:@"play.rectangle" withConfiguration:cfg];
+    cell.iconView.image=[UIImage systemImageNamed:hasDirect?@"play.rectangle":@"arrow.up.right.square" withConfiguration:cfg];
     cell.iconView.tintColor=RSFBText();
     cell.titleLabel.text=[NSString stringWithFormat:@"Reel %@",vid];
     cell.titleLabel.textColor=RSFBText();
-    cell.subtitleLabel.text=whenText.length ? [NSString stringWithFormat:@"Đã xem đến %@  •  %@",timeText,whenText] : [NSString stringWithFormat:@"Đã xem đến %@",timeText];
+    NSString *modeText=hasDirect ? @"Phát riêng" : @"Mở FB";
+    cell.subtitleLabel.text=whenText.length ? [NSString stringWithFormat:@"%@  •  %@  •  %@",timeText,whenText,modeText] : [NSString stringWithFormat:@"Đã xem đến %@  •  %@",timeText,modeText];
     cell.subtitleLabel.textColor=RSFBSubtext();
     cell.accessoryType=UITableViewCellAccessoryNone;
     return cell;
@@ -319,7 +757,15 @@ void RSOpenLast(void) {
     NSDictionary *entry=self.items[ip.row];
     NSString *vid=entry[@"id"];
     double seconds=[entry[@"seconds"] doubleValue];
-    [self dismissViewControllerAnimated:YES completion:^{ openHistoryReel(vid,seconds); }];
+    NSArray<NSURL *> *urls=urlsFromEntry(entry);
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (urls.count) {
+            RSReopenHistoryEntry(vid,urls,seconds,NO);
+        } else {
+            RSNotice(@"Mục cũ chưa lưu liên kết phát riêng. Xem lại vài giây để lưu đầy đủ.");
+            openHistoryReel(vid,seconds);
+        }
+    }];
 }
 - (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)ip {
     if (style!=UITableViewCellEditingStyleDelete) return;
