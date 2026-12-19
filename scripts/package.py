@@ -3,7 +3,7 @@ import hashlib, os, plistlib, shutil, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 source=Path(sys.argv[1]).resolve()
 dest=Path(sys.argv[2]).resolve()
-library=Path(__file__).resolve().parent/'build/ReelKit.dylib'
+library=Path(__file__).resolve().parent.parent/'build/ReelKit.dylib'
 expected='a0efb3c0b3344e7a76ed4e9f7d01132f8bc4218058efedfcfa3269d7aaa3e9eb'
 root='Payload/Facebook.app/'
 def check(value,label):

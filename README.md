@@ -12,37 +12,36 @@ Dynamic library (`ReelKit.dylib`) targeting Facebook for iOS `579.0.0` (`CFBundl
 - Appearance and links: OLED black dark-mode surface overrides, HDR disable (SDR), Reels clear mode, and clipboard tracking-parameter stripping on outbound Facebook share URLs (`fbclid`, `mibextid`, `utm_*`, etc.). The clipboard is never read.
 - Settings: native-style Facebook Settings sheet opened from the gear button in Reels, the PiP button menu, or a two-finger long-press on the tab bar.
 
+## Repository layout
+
+- `src/` - Objective-C / C dylib source files and pure policy headers.
+- `tests/` - Host-side macOS unit tests for policy, link cleaning, and hook checks.
+- `scripts/` - `build.sh`, `test.sh`, and `package.py`.
+- `tools/` - Mach-O inspection helpers (`methods.py`, `calls.py`).
+- `docs/` - Verified Facebook `579.0.0` method and call-site notes.
+
 ## Build and test
 
 Requires macOS with Xcode command line tools (iOS SDK + macOS SDK).
 
 ```bash
-bash build.sh
+bash scripts/build.sh
+bash scripts/test.sh
 ```
 
-`build.sh` compiles `Core.m` under MRC and the remaining 11 modules under ARC with `-target arm64-apple-ios15.1 -Wall -Werror -Os`, links against Apple system frameworks with install name `@rpath/ReelKit.dylib`, ad-hoc signs `build/ReelKit.dylib`, and checks `codesign --verify --strict`.
+`scripts/build.sh` compiles `src/Core.m` under MRC and the remaining 11 modules under ARC with `-target arm64-apple-ios15.1 -Wall -Werror -Os`, links against Apple system frameworks with install name `@rpath/ReelKit.dylib`, ad-hoc signs `build/ReelKit.dylib`, and checks `codesign --verify --strict`.
 
-Run the host unit tests on macOS:
-
-```bash
-xcrun --sdk macosx clang -Wall -Werror AppearanceTests.c -o build/appearance-tests && build/appearance-tests
-xcrun --sdk macosx clang -Wall -Werror PlaybackTests.c -o build/playback-tests && build/playback-tests
-xcrun --sdk macosx clang -Wall -Werror MiniTests.c -o build/mini-tests && build/mini-tests
-xcrun --sdk macosx clang -Wall -Werror -fobjc-arc -framework Foundation DownloadTests.m -o build/download-tests && build/download-tests
-xcrun --sdk macosx clang -Wall -Werror -fobjc-arc -framework Foundation CleanURL.m StudioTests.m -o build/studio-tests && build/studio-tests
-```
-
-`test.sh` runs `Tests.m`, `MiniTests.c`, and `RefreshTests.m`.
+`scripts/test.sh` runs the host unit tests (`AppearanceTests.c`, `PlaybackTests.c`, `MiniTests.c`, `DownloadTests.m`, and `StudioTests.m`).
 
 ## Packaging
 
 To inject `build/ReelKit.dylib` into the matching decrypted Facebook `579.0.0` IPA (without an existing `ReelKit` load command):
 
 ```bash
-python3 package.py /path/to/Facebook-579.0.0.ipa ./Facebook-579-ReelKit-Studio.ipa
+python3 scripts/package.py /path/to/Facebook-579.0.0.ipa ./Facebook-579-ReelKit-Studio.ipa
 ```
 
-`package.py` checks the exact input SHA-256, appends one `LC_LOAD_DYLIB` entry for `@rpath/ReelKit.dylib` in header padding, copies the dylib into `Payload/Facebook.app/Frameworks/`, ad-hoc signs the bundle, and verifies zip CRCs.
+`scripts/package.py` checks the exact input SHA-256, appends one `LC_LOAD_DYLIB` entry for `@rpath/ReelKit.dylib` in header padding, copies the dylib into `Payload/Facebook.app/Frameworks/`, ad-hoc signs the bundle, and verifies zip CRCs.
 
 To update an existing installation without losing login state, replace `Frameworks/ReelKit.dylib` and re-sign with the exact same `CFBundleIdentifier` and signing certificate (`Team ID` / Keychain access groups).
 
