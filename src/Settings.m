@@ -275,6 +275,10 @@ void RSNotice(NSString *message) {
             @[@"ad2",@"Ẩn quảng cáo Bảng tin",@"newspaper"],
             @[@"ad4",@"Ẩn quảng cáo Watch",@"tv"],
             @[@"ad8",@"Ẩn quảng cáo Tin",@"circle.dashed"]]],
+        @[@"Quicksnap",
+          @"Tải ảnh từ thư viện đã cắt chuẩn khung vuông Quicksnap (1:1) và bỏ chặn chụp màn hình.",@[
+            @[@"qsGallery",@"Nút tải ảnh từ thư viện",@"photo.on.rectangle"],
+            @[@"qsAllowScreenshot",@"Cho phép chụp màn hình Quicksnap",@"camera.viewfinder"]]],
         @[@"Tùy chọn",
           @"Tùy chỉnh giao diện, thanh tab và bảo mật liên kết của bạn trên Facebook.",@[
             @[@"oled",@"Giao diện đen OLED tuyệt đối",@"moon"],
