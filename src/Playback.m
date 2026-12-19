@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
+#import <stdatomic.h>
 
 static NSString *const savedKey=@"ReelKit579.lastReel";
 static NSString *const historyKey=@"ReelKit579.history";
@@ -24,6 +25,7 @@ static NSMutableSet<NSString *> *inFlightThumbs;
 static dispatch_queue_t thumbQueue;
 static __weak id lastPiPPlayer;
 static double lastPiPArmAt;
+static atomic_bool rsReelsVisible;
 static NSDictionary *previousLaunch,*requested;
 static double requestExpires;
 static double resumeGraceUntil;
@@ -1342,6 +1344,7 @@ void RSPlayerShown(UIViewController *vc) {
         [sessions addObject:s];
     }
     s.visible=YES;
+    atomic_store(&rsReelsVisible,true);
 }
 void RSPlayerSaveBeforeHide(UIViewController *vc) {
     if (!NSThread.isMainThread) return;
@@ -1351,12 +1354,14 @@ void RSPlayerHidden(UIViewController *vc) {
     RSPlaybackSession *s=state(vc);
     [s saveNow:YES];[s releaseBackground];
     s.visible=NO;s.player=nil;s.clip=nil;
+    BOOL anyVisible=NO;
+    for (RSPlaybackSession *item in sessions.allObjects) {
+        if (item.visible) { anyVisible=YES; break; }
+    }
+    atomic_store(&rsReelsVisible,anyVisible);
 }
 BOOL RSIsReelsVisible(void) {
-    for (RSPlaybackSession *s in sessions.allObjects) {
-        if (s.visible && s.owner.viewIfLoaded.window != nil) return YES;
-    }
-    return NO;
+    return atomic_load(&rsReelsVisible);
 }
 void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
     if (!NSThread.isMainThread || !p || !vc) return;
@@ -1378,10 +1383,14 @@ void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
     if (requested || previousLaunch) restorePosition(s,requested ?: previousLaunch);
     [s configure];
     if (RSOn(@"autoPiP") && !RSSplitIsActive() && yes(p,"isPlaying") &&
-        (lastPiPPlayer!=p || clockNow()-lastPiPArmAt>=1.2)) {
+        (lastPiPPlayer!=p || clockNow()-lastPiPArmAt>=2.0)) {
         lastPiPPlayer=p;
         lastPiPArmAt=clockNow();
-        RSPrepareAutoPiP(p);
+        __weak id weakPlayer=p;
+        dispatch_async(dispatch_get_main_queue(),^{
+            id live=weakPlayer;
+            if (live && RSIsReelsVisible()) RSPrepareAutoPiP(live);
+        });
     }
     if (clockNow()-s.lastWrite>=2) [s save];
 }
