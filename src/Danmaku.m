@@ -4,6 +4,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#import <stdatomic.h>
 
 static const NSUInteger kMaxCachedReels = 40;
 static const NSUInteger kMaxCommentsPerReel = 80;
@@ -23,17 +24,24 @@ static NSMutableSet<NSString *> *inflightVideos;
 static NSMapTable<NSString *, id> *inlineManagers;
 static NSHashTable<UIViewController *> *attachedVCs;
 static NSString *activeVideoID;
+static __weak id lastKnownSession;
+static atomic_int diagReqCount, diagRespCount, diagTopLevelCount;
 
 static IMP oldInlineInit590, oldInlineInit579, oldInlineCandidates, oldInlinePresent;
-static IMP oldRespInit579;
-static IMP oldStreamInitLoad, oldStreamLive, oldStreamPosted;
+static IMP oldRespInit590, oldRespInit579;
+static IMP oldStreamInitLoad, oldStreamLive, oldStreamPosted, oldStreamFeedback, oldStreamFeedbackSrc;
 static IMP oldAnnInitLoad, oldAnnLive, oldAnnPosted;
+static IMP oldTopLevelInit, oldTopLevelLive, oldTopLevelPosted;
 
 typedef __attribute__((ns_returns_retained)) id (*RSDMInit590Fn)(
     __attribute__((ns_consumed)) id, SEL, id, id, id, double, BOOL);
 typedef __attribute__((ns_returns_retained)) id (*RSDMInit579Fn)(
     __attribute__((ns_consumed)) id, SEL, id, id, double, BOOL, BOOL, BOOL);
+typedef __attribute__((ns_returns_retained)) id (*RSDMResp590Fn)(
+    __attribute__((ns_consumed)) id, SEL, id, id, id, id, id, double);
 typedef __attribute__((ns_returns_retained)) id (*RSDMResp579Fn)(
+    __attribute__((ns_consumed)) id, SEL, id, id, id, id);
+typedef __attribute__((ns_returns_retained)) id (*RSDMTopLevelInitFn)(
     __attribute__((ns_consumed)) id, SEL, id, id, id, id);
 
 static id dmObj(id o, const char *name) {
@@ -184,6 +192,7 @@ static void requestInlineOnce(id mgr, NSString *videoID) {
         [inflightVideos addObject:videoID];
         os_unfair_lock_unlock(&storeLock);
     }
+    atomic_fetch_add(&diagReqCount, 1);
     @try {
         ((void(*)(id, SEL))objc_msgSend)(mgr, sel);
     } @catch (NSException *exc) {
@@ -203,6 +212,7 @@ static void requestInlineOnce(id mgr, NSString *videoID) {
 @end
 @implementation RSDanmakuInlineDelegate
 - (void)shortsInlineCommentsManagerRequestDidComplete:(BOOL)success inlineCommentText:(NSAttributedString *)text {
+    atomic_fetch_add(&diagRespCount, 1);
     NSString *vid = self.videoID;
     os_unfair_lock_lock(&storeLock);
     if (vid.length) [inflightVideos removeObject:vid];
@@ -241,8 +251,8 @@ static void fetchCommentsForVideoWithSession(NSString *vid) {
         requestInlineOnce(existingMgr, vid);
         return;
     }
-    if (tried || !sessInfo) return;
-    id session = sessInfo[@"session"];
+    if (tried && !existingMgr) return;
+    id session = sessInfo[@"session"] ?: lastKnownSession;
     if (!session) return;
     Class mgrCls = objc_getClass("FBShortsInlineCommentsManager");
     if (!mgrCls) return;
@@ -302,7 +312,28 @@ static void ingestGenericComment(id obj, NSString *videoID, BOOL isMine) {
         id authorObj = dmObj(obj, "author");
         NSString *author = [authorObj isKindOfClass:NSString.class]
             ? (NSString *)authorObj : dmObj(authorObj, "name");
+        if (text.length) atomic_fetch_add(&diagTopLevelCount, 1);
         recordComment(videoID, cid, author, text, isMine);
+    } @catch (NSException *exc) {
+    }
+}
+static void ingestFeedback(id feedback, NSString *videoID) {
+    if (!feedback) return;
+    @try {
+        id conn = dmObj(feedback, "topLevelComments");
+        id edges = dmObj(conn, "edges");
+        if ([edges isKindOfClass:NSArray.class] || [edges isKindOfClass:NSOrderedSet.class]) {
+            for (id edge in edges) {
+                id node = dmObj(edge, "node") ?: edge;
+                if (node) ingestGenericComment(node, videoID, NO);
+            }
+        }
+        id nodes = dmObj(conn, "nodes");
+        if ([nodes isKindOfClass:NSArray.class] || [nodes isKindOfClass:NSOrderedSet.class]) {
+            for (id node in nodes) {
+                if (node) ingestGenericComment(node, videoID, NO);
+            }
+        }
     } @catch (NSException *exc) {
     }
 }
@@ -573,6 +604,7 @@ void RSDanmakuDetach(UIViewController *vc) {
     if (ov) [ov stopAndClear:YES];
 }
 void RSDanmakuRegisterSession(id session, NSString *videoID, double durationSeconds, NSString *storyID) {
+    if (session) lastKnownSession = session;
     NSString *vid = dmVideoID(videoID);
     if (!session || !vid.length) return;
     ensureStores();
@@ -587,6 +619,15 @@ void RSDanmakuRegisterSession(id session, NSString *videoID, double durationSeco
             fetchCommentsForVideoWithSession(vid);
         });
     }
+}
+void RSDanmakuCaptureComponent(id component) {
+    if (!component) return;
+    id session = dmObj(component, "session");
+    if (!session) return;
+    lastKnownSession = session;
+    id frag = dmObj(component, "fragment");
+    NSString *vid = dmVideoID(dmObj(frag, "graphQLID"));
+    if (vid.length) RSDanmakuRegisterSession(session, vid, 0.0, nil);
 }
 void RSDanmakuSetVideo(UIViewController *vc, NSString *videoID) {
     if (!NSThread.isMainThread || !vc) return;
@@ -609,14 +650,7 @@ void RSDanmakuSetVideo(UIViewController *vc, NSString *videoID) {
 void RSDanmakuIngestStory(id story, NSString *fallbackVideoID) {
     if (!story || !RSOn(@"danmaku")) return;
     @try {
-        id feedback = dmObj(story, "feedback");
-        id conn = dmObj(feedback, "topLevelComments");
-        id edges = dmObj(conn, "edges");
-        if (![edges isKindOfClass:NSArray.class]) return;
-        for (id edge in (NSArray *)edges) {
-            id node = dmObj(edge, "node");
-            if (node) ingestGenericComment(node, fallbackVideoID, NO);
-        }
+        ingestFeedback(dmObj(story, "feedback"), fallbackVideoID);
     } @catch (NSException *exc) {
     }
 }
@@ -625,6 +659,15 @@ NSUInteger RSDanmakuCountForCurrent(void) {
     NSString *vid = activeVideoID;
     os_unfair_lock_unlock(&storeLock);
     return vid.length ? commentsForVideo(vid).count : 0;
+}
+NSString *RSDanmakuDiagSummary(void) {
+    os_unfair_lock_lock(&storeLock);
+    BOOL hasVid = activeVideoID.length > 0;
+    os_unfair_lock_unlock(&storeLock);
+    return [NSString stringWithFormat:@"v:%d s:%d q:%d r:%d c:%d",
+        hasVid ? 1 : 0, lastKnownSession != nil ? 1 : 0,
+        atomic_load(&diagReqCount), atomic_load(&diagRespCount),
+        atomic_load(&diagTopLevelCount)];
 }
 BOOL RSDanmakuIsFetchingCurrent(void) {
     ensureStores();
@@ -677,6 +720,7 @@ static void dmInlineCandidates(id self, SEL cmd, id candidates, BOOL enableWheel
         os_unfair_lock_unlock(&storeLock);
     }
     if ([candidates isKindOfClass:NSArray.class]) {
+        atomic_fetch_add(&diagRespCount, (int)((NSArray *)candidates).count);
         for (id resp in (NSArray *)candidates) ingestInlineResponse(resp, vid);
     }
 }
@@ -689,11 +733,50 @@ static void dmInlinePresent(id self, SEL cmd) {
     }
     ingestInlineResponse(dmObj(self, "response"), vid);
 }
+static __attribute__((ns_returns_retained)) id dmRespInit590(
+    __attribute__((ns_consumed)) id self, SEL cmd, id photoURL, id cid, id text, id author, id authorId, double createdTime) {
+    id out = oldRespInit590 ? ((RSDMResp590Fn)oldRespInit590)(self, cmd, photoURL, cid, text, author, authorId, createdTime) : nil;
+    if (out) {
+        atomic_fetch_add(&diagRespCount, 1);
+        recordComment(nil, cid, author, text, NO);
+    }
+    return out;
+}
 static __attribute__((ns_returns_retained)) id dmRespInit579(
     __attribute__((ns_consumed)) id self, SEL cmd, id photoURL, id cid, id text, id author) {
     id out = oldRespInit579 ? ((RSDMResp579Fn)oldRespInit579)(self, cmd, photoURL, cid, text, author) : nil;
-    if (out) recordComment(nil, cid, author, text, NO);
+    if (out) {
+        atomic_fetch_add(&diagRespCount, 1);
+        recordComment(nil, cid, author, text, NO);
+    }
     return out;
+}
+static void dmStreamFeedback(id self, SEL cmd, id feedback) {
+    if (oldStreamFeedback) ((void(*)(id, SEL, id))oldStreamFeedback)(self, cmd, feedback);
+    ingestFeedback(feedback, videoIDForCommentStream(self));
+}
+static void dmStreamFeedbackSrc(id self, SEL cmd, id feedback, NSInteger src) {
+    if (oldStreamFeedbackSrc) ((void(*)(id, SEL, id, NSInteger))oldStreamFeedbackSrc)(self, cmd, feedback, src);
+    ingestFeedback(feedback, videoIDForCommentStream(self));
+}
+static __attribute__((ns_returns_retained)) id dmTopLevelInit(
+    __attribute__((ns_consumed)) id self, SEL cmd, id response, id feedback, id dataModel, id toolbox) {
+    id out = oldTopLevelInit ? ((RSDMTopLevelInitFn)oldTopLevelInit)(self, cmd, response, feedback, dataModel, toolbox) : nil;
+    NSString *vid = videoIDForCommentStream(nil);
+    ingestFeedback(feedback, vid);
+    if (response) {
+        ingestFeedback(dmObj(response, "feedback") ?: response, vid);
+    }
+    if (out) ingestFeedback(dmObj(out, "feedbackWithPaginableArray"), vid);
+    return out;
+}
+static void dmTopLevelLive(id self, SEL cmd, id comment, id pos) {
+    if (oldTopLevelLive) ((void(*)(id, SEL, id, id))oldTopLevelLive)(self, cmd, comment, pos);
+    ingestGenericComment(comment, videoIDForCommentStream(nil), NO);
+}
+static void dmTopLevelPosted(id self, SEL cmd, id comment) {
+    if (oldTopLevelPosted) ((void(*)(id, SEL, id))oldTopLevelPosted)(self, cmd, comment);
+    ingestGenericComment(comment, videoIDForCommentStream(nil), YES);
 }
 static void dmStreamInitLoad(id self, SEL cmd, id comments, id indexes) {
     if (oldStreamInitLoad) ((void(*)(id, SEL, id, id))oldStreamInitLoad)(self, cmd, comments, indexes);
@@ -736,6 +819,8 @@ void RSInstallDanmaku(void) {
     RKReplace(inlineMgr, "_presentInlineComment", "v16@0:8", (IMP)dmInlinePresent, &oldInlinePresent);
 
     Class respCls = objc_getClass("FBShortsInlineCommentResponse");
+    RKReplace(respCls, "initWithProfilePhotoUrl:commentId:commentText:author:authorId:createdTime:",
+              "@64@0:8@16@24@32@40@48d56", (IMP)dmRespInit590, &oldRespInit590);
     RKReplace(respCls, "initWithProfilePhotoUrl:commentId:commentText:author:",
               "@48@0:8@16@24@32@40", (IMP)dmRespInit579, &oldRespInit579);
 
@@ -746,6 +831,18 @@ void RSInstallDanmaku(void) {
               "v32@0:8@16@24", (IMP)dmStreamLive, &oldStreamLive);
     RKReplace(streamVC, "didReceiveCommentAfterPost:",
               "v24@0:8@16", (IMP)dmStreamPosted, &oldStreamPosted);
+    RKReplace(streamVC, "didUpdateFeedback:",
+              "v24@0:8@16", (IMP)dmStreamFeedback, &oldStreamFeedback);
+    RKReplace(streamVC, "didUpdateFeedback:source:",
+              "v32@0:8@16q24", (IMP)dmStreamFeedbackSrc, &oldStreamFeedbackSrc);
+
+    Class topCtrl = objc_getClass("FBCommentStreamTopLevelCommentsController");
+    RKReplace(topCtrl, "initWithCommentsQueryResponse:feedback:dataModel:toolbox:",
+              "@48@0:8@16@24@32@40", (IMP)dmTopLevelInit, &oldTopLevelInit);
+    RKReplace(topCtrl, "didReceiveLiveComment:insertionPosition:",
+              "v32@0:8@16@24", (IMP)dmTopLevelLive, &oldTopLevelLive);
+    RKReplace(topCtrl, "didReceiveCommentAfterPost:",
+              "v24@0:8@16", (IMP)dmTopLevelPosted, &oldTopLevelPosted);
 
     Class ann = objc_getClass("FBFeedbackCommentsSectionComponentListenerAnnouncer");
     RKReplace(ann, "didReceiveCommentsAfterInitialLoad:atIndexes:",
