@@ -8,9 +8,12 @@ static NSString *const splitCallsite = @"ReelKitSplit";
 static const CGFloat splitDividerHeight = 30.0;
 
 static IMP origSetContentIMP, origEvictIMP, origEvictStaleIMP, origSetMutedIMP;
+static IMP origNewsAppearIMP, origVideoHomeAppearIMP;
 static __weak UIViewController *cachedTabHost;
 static __weak UIViewController *cachedHomeVC;
+static __weak UIViewController *cachedHomeLeafVC;
 static __weak UIViewController *cachedReelsVC;
+static __weak UIViewController *cachedReelsLeafVC;
 static NSHashTable *playbackRegistry;
 static NSHashTable *mutedBySplit;
 static BOOL reelsAudioFocused = YES;
@@ -27,6 +30,14 @@ static BOOL viewContainsClass(UIViewController *vc, Class target, int depth) {
     if ([vc isKindOfClass:target]) return YES;
     for (UIViewController *child in vc.childViewControllers) {
         if (viewContainsClass(child, target, depth + 1)) return YES;
+    }
+    return NO;
+}
+static BOOL vcContainsVC(UIViewController *ancestor, UIViewController *target, int depth) {
+    if (!ancestor || !target || depth > 18) return NO;
+    if (ancestor == target) return YES;
+    for (UIViewController *child in ancestor.childViewControllers) {
+        if (vcContainsVC(child, target, depth + 1)) return YES;
     }
     return NO;
 }
@@ -51,9 +62,31 @@ static int classifyTabVC(UIViewController *vc) {
     return 0;
 }
 static void rememberTabVC(UIViewController *vc) {
+    if (![vc isKindOfClass:UIViewController.class]) return;
     int kind = classifyTabVC(vc);
     if (kind == 1) cachedHomeVC = vc;
     else if (kind == 2) cachedReelsVC = vc;
+}
+static void collectVCObject(id obj) {
+    if ([obj isKindOfClass:UIViewController.class]) {
+        rememberTabVC((UIViewController *)obj);
+    } else if ([obj isKindOfClass:NSArray.class] || [obj isKindOfClass:NSOrderedSet.class]) {
+        for (id item in obj) {
+            if ([item isKindOfClass:UIViewController.class]) rememberTabVC((UIViewController *)item);
+        }
+    }
+}
+static void scanDictIvar(id mgr, const char *ivarName) {
+    if (!mgr) return;
+    @try {
+        Ivar iv = class_getInstanceVariable(object_getClass(mgr), ivarName);
+        if (!iv) return;
+        id dict = object_getIvar(mgr, iv);
+        if ([dict isKindOfClass:NSDictionary.class]) {
+            for (id val in ((NSDictionary *)dict).allValues) collectVCObject(val);
+        }
+    } @catch (NSException *exc) {
+    }
 }
 static id sectionManagerFromHost(UIViewController *host) {
     UIViewController *tabVC = field(host, "tabBarViewController");
@@ -65,41 +98,72 @@ static id sectionManagerFromHost(UIViewController *host) {
     }
     return nil;
 }
+static BOOL isCollection(id obj) {
+    return [obj isKindOfClass:NSArray.class] || [obj isKindOfClass:NSOrderedSet.class];
+}
 static NSUInteger fillTabsFromSectionManager(UIViewController *host) {
     id mgr = sectionManagerFromHost(host);
     if (!mgr) return 0;
-    NSArray *tabs = field(mgr, "availableTabs") ?: field(mgr, "tabs");
-    if (![tabs isKindOfClass:NSArray.class]) return 0;
+    // First scan already-instantiated caches (zero side effects).
+    scanDictIvar(mgr, "_viewControllerCache");
+    scanDictIvar(mgr, "_viewControllerCacheForBookmark");
+    if (cachedHomeVC && cachedReelsVC) return 2;
+
     id defTab = field(mgr, "defaultTab");
     if (!cachedHomeVC && defTab && RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) {
-        NSArray *vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), defTab);
-        if ([vcs isKindOfClass:NSArray.class] && vcs.firstObject && [vcs.firstObject isKindOfClass:UIViewController.class]) {
-            UIViewController *cand = vcs.firstObject;
-            if (classifyTabVC(cand) == 1 || classifyTabVC(cand) == 0) cachedHomeVC = cand;
-        }
-    }
-    for (id item in tabs) {
-        if (RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) {
-            NSArray *vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), item);
-            if ([vcs isKindOfClass:NSArray.class]) {
+        @try {
+            id vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), defTab);
+            collectVCObject(vcs);
+            if (!cachedHomeVC && isCollection(vcs)) {
                 for (id cand in vcs) {
-                    if ([cand isKindOfClass:UIViewController.class]) rememberTabVC(cand);
+                    if ([cand isKindOfClass:UIViewController.class] && classifyTabVC(cand) != 2) {
+                        cachedHomeVC = cand;
+                        break;
+                    }
                 }
             }
-        }
-        id bid = field(item, "bookmarkID");
-        if (bid && RKMatch(mgr, "viewControllerForBookmark:", "@24@0:8@16")) {
-            id cand = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllerForBookmark:"), bid);
-            if ([cand isKindOfClass:UIViewController.class]) rememberTabVC(cand);
+        } @catch (NSException *exc) {
         }
     }
-    return tabs.count;
+
+    NSUInteger count = 0;
+    id sources[3] = {
+        field(mgr, "availableTabs"),
+        field(mgr, "tabs"),
+        field(mgr, "tabsAndSubnavItems")
+    };
+    for (int i = 0; i < 3; i++) {
+        id tabs = sources[i];
+        if (!isCollection(tabs)) continue;
+        count = MAX(count, [tabs count]);
+        for (id item in tabs) {
+            if (cachedHomeVC && cachedReelsVC) return count;
+            @try {
+                if (RKMatch(mgr, "viewControllersForAppSection:", "@24@0:8@16")) {
+                    id vcs = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllersForAppSection:"), item);
+                    collectVCObject(vcs);
+                }
+                if (cachedHomeVC && cachedReelsVC) return count;
+                id bid = field(item, "bookmarkID");
+                if (bid && RKMatch(mgr, "viewControllerForBookmark:", "@24@0:8@16")) {
+                    id cand = ((id(*)(id, SEL, id))objc_msgSend)(mgr, sel_registerName("viewControllerForBookmark:"), bid);
+                    collectVCObject(cand);
+                }
+            } @catch (NSException *exc) {
+            }
+        }
+    }
+    return count;
 }
 static UIWindow *activeKeyWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive && [scene isKindOfClass:UIWindowScene.class]) {
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+        if ([scene isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
                 if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal) return w;
+            }
+            for (UIWindow *w in ws.windows) {
+                if (w.windowLevel == UIWindowLevelNormal && !w.hidden) return w;
             }
         }
     }
@@ -150,6 +214,12 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 @property(nonatomic) CGRect origContentFrame;
 @property(nonatomic, weak) UIViewController *origHomeParent;
 @property(nonatomic, weak) UIViewController *origReelsParent;
+@property(nonatomic, weak) UIView *origHomeSuperview;
+@property(nonatomic, weak) UIView *origReelsSuperview;
+@property(nonatomic) CGRect origHomeFrame;
+@property(nonatomic) CGRect origReelsFrame;
+@property(nonatomic, weak) UINavigationController *origSharedNav;
+@property(nonatomic, copy) NSArray<UIViewController *> *origSharedNavVCs;
 @property(nonatomic) UIEdgeInsets origHomeInsets;
 @property(nonatomic) UIEdgeInsets origReelsInsets;
 @property(nonatomic, strong) UIView *topPane;
@@ -162,6 +232,7 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 @property(nonatomic, strong) UILabel *paneLabel;
 @property(nonatomic) double ratio;
 @property(nonatomic) BOOL reelsOnTop;
+@property(nonatomic) BOOL panesMounted;
 @property(nonatomic) BOOL closing;
 - (int)paneOwnerForController:(id)ctrl;
 - (void)applyAudioFocus;
@@ -248,9 +319,7 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 
     self.origHomeInsets = self.homeVC.additionalSafeAreaInsets;
     self.origReelsInsets = self.reelsVC.additionalSafeAreaInsets;
-    [self mountPanes];
     [self refreshChrome];
-    [self applyAudioFocus];
 }
 - (UIButton *)barButton:(NSString *)symbol label:(NSString *)label action:(SEL)action {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -287,6 +356,11 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
     self.topPane.frame = CGRectMake(0, topY, sz.width, topH);
     self.dividerBar.frame = CGRectMake(0, divY, sz.width, splitDividerHeight);
     self.bottomPane.frame = CGRectMake(0, botY, sz.width, botH);
+    if (!self.panesMounted && !self.closing && sz.width >= 100 && topH >= 40 && botH >= 40) {
+        self.panesMounted = YES;
+        [self mountPanes];
+        [self applyAudioFocus];
+    }
     UIViewController *topVC = self.reelsOnTop ? self.reelsVC : self.homeVC;
     UIViewController *botVC = self.reelsOnTop ? self.homeVC : self.reelsVC;
     if (topVC.viewIfLoaded) topVC.viewIfLoaded.frame = self.topPane.bounds;
@@ -407,14 +481,34 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
         [host.viewIfLoaded setNeedsLayout];
         [host.viewIfLoaded layoutIfNeeded];
     }
-    if (origHomeParent && origHomeParent != host && !home.parentViewController && origHomeParent.viewIfLoaded) {
-        attachChildVC(origHomeParent, home, origHomeParent.viewIfLoaded);
+    if (self.origSharedNav && self.origSharedNavVCs.count) {
+        @try {
+            [self.origSharedNav setViewControllers:self.origSharedNavVCs animated:NO];
+        } @catch (NSException *exc) {
+        }
     }
-    if (origReelsParent && origReelsParent != host && !reels.parentViewController && origReelsParent.viewIfLoaded) {
-        attachChildVC(origReelsParent, reels, origReelsParent.viewIfLoaded);
+    if (origHomeParent && origHomeParent != host && origHomeParent != self.origSharedNav && !home.parentViewController) {
+        UIView *slot = self.origHomeSuperview ?: origHomeParent.viewIfLoaded;
+        if (slot) {
+            attachChildVC(origHomeParent, home, slot);
+            if (!CGRectIsEmpty(self.origHomeFrame) && slot == self.origHomeSuperview) {
+                home.viewIfLoaded.frame = self.origHomeFrame;
+            }
+        }
+    }
+    if (origReelsParent && origReelsParent != host && origReelsParent != self.origSharedNav && !reels.parentViewController) {
+        UIView *slot = self.origReelsSuperview ?: origReelsParent.viewIfLoaded;
+        if (slot) {
+            attachChildVC(origReelsParent, reels, slot);
+            if (!CGRectIsEmpty(self.origReelsFrame) && slot == self.origReelsSuperview) {
+                reels.viewIfLoaded.frame = self.origReelsFrame;
+            }
+        }
     }
     self.homeVC = nil;
     self.reelsVC = nil;
+    self.origSharedNav = nil;
+    self.origSharedNavVCs = nil;
 }
 - (void)closeSplit {
     if (self.closing) return;
@@ -439,6 +533,37 @@ static void attachChildVC(UIViewController *parent, UIViewController *child, UIV
 
 BOOL RSSplitIsActive(void) {
     return activeSplitVC != nil || splitTransitioning;
+}
+void RSSplitRememberReelsVC(UIViewController *vc) {
+    if (![vc isKindOfClass:UIViewController.class] || RSSplitIsActive()) return;
+    cachedReelsLeafVC = vc;
+    UIViewController *parent = vc.parentViewController;
+    Class videoCls = objc_getClass("FBVideoHomeViewController");
+    if (videoCls && [parent isKindOfClass:videoCls]) {
+        cachedReelsLeafVC = parent;
+        if (!cachedReelsVC) cachedReelsVC = parent.navigationController ?: parent;
+    } else if (!cachedReelsVC) {
+        cachedReelsVC = vc;
+    }
+}
+static void onNewsAppear(UIViewController *vc, SEL cmd, BOOL animated) {
+    if (origNewsAppearIMP) ((void(*)(id, SEL, BOOL))origNewsAppearIMP)(vc, cmd, animated);
+    if (RSSplitIsActive() || !vc) return;
+    Class boxCls = objc_getClass("FBNewsFeedViewControllerContainer");
+    UIViewController *chosen = (boxCls && [vc.parentViewController isKindOfClass:boxCls])
+        ? vc.parentViewController : vc;
+    cachedHomeLeafVC = chosen;
+    if (!cachedHomeVC || cachedHomeVC == cachedReelsVC) {
+        cachedHomeVC = chosen.navigationController ?: chosen;
+    }
+}
+static void onVideoHomeAppear(UIViewController *vc, SEL cmd, BOOL animated) {
+    if (origVideoHomeAppearIMP) ((void(*)(id, SEL, BOOL))origVideoHomeAppearIMP)(vc, cmd, animated);
+    if (RSSplitIsActive() || !vc) return;
+    cachedReelsLeafVC = vc;
+    if (!cachedReelsVC || cachedReelsVC == cachedHomeVC) {
+        cachedReelsVC = vc.navigationController ?: vc;
+    }
 }
 static void onSetContentVC(UIViewController *host, SEL cmd, UIViewController *content) {
     cachedTabHost = host;
@@ -493,8 +618,26 @@ void RSPresentSplit(void) {
     NSUInteger tabCount = 0;
     if (!cachedHomeVC || !cachedReelsVC) tabCount = fillTabsFromSectionManager(host);
 
-    UIViewController *home = cachedHomeVC;
-    UIViewController *reels = cachedReelsVC;
+    UIViewController *home = cachedHomeVC ?: cachedHomeLeafVC;
+    UIViewController *reels = cachedReelsVC ?: cachedReelsLeafVC;
+    UINavigationController *sharedNav = nil;
+    NSArray<UIViewController *> *sharedNavVCs = nil;
+    if (home && reels && (home == reels || vcContainsVC(home, reels, 0) || vcContainsVC(reels, home, 0))) {
+        if ([home isKindOfClass:UINavigationController.class] && home == reels) {
+            sharedNav = (UINavigationController *)home;
+            sharedNavVCs = [sharedNav.viewControllers copy];
+        }
+        UIViewController *hLeaf = cachedHomeLeafVC ?: tabRoot(home);
+        UIViewController *rLeaf = cachedReelsLeafVC ?: tabRoot(reels);
+        if (hLeaf && rLeaf && hLeaf != rLeaf && !vcContainsVC(hLeaf, rLeaf, 0) && !vcContainsVC(rLeaf, hLeaf, 0)) {
+            if (!sharedNav && hLeaf.navigationController && hLeaf.navigationController == rLeaf.navigationController) {
+                sharedNav = hLeaf.navigationController;
+                sharedNavVCs = [sharedNav.viewControllers copy];
+            }
+            home = hLeaf;
+            reels = rLeaf;
+        }
+    }
     if (!home) {
         RSNotice([NSString stringWithFormat:@"Chưa lấy được tab Trang chủ (%lu tab). Hãy mở Trang chủ 1 lần rồi thử lại.", (unsigned long)tabCount]);
         return;
@@ -503,11 +646,11 @@ void RSPresentSplit(void) {
         RSNotice([NSString stringWithFormat:@"Chưa lấy được tab Reels (%lu tab). Hãy mở tab Reels 1 lần rồi thử lại.", (unsigned long)tabCount]);
         return;
     }
-    if (home == reels) {
-        RSNotice(@"Không tách được riêng hai tab Home và Reels.");
+    if (home == reels || vcContainsVC(home, reels, 0) || vcContainsVC(reels, home, 0)) {
+        RSNotice(@"Không tách được riêng hai tab Home và Reels. Hãy mở Trang chủ và Reels mỗi tab 1 lần rồi thử lại.");
         return;
     }
-    if (host.presentedViewController) {
+    if (host.presentedViewController && !host.presentedViewController.isBeingDismissed) {
         RSNotice(@"Đóng cửa sổ đang mở rồi thử lại chia đôi.");
         return;
     }
@@ -522,6 +665,12 @@ void RSPresentSplit(void) {
     split.origContentFrame = origContent.viewIfLoaded ? origContent.viewIfLoaded.frame : CGRectZero;
     split.origHomeParent = home.parentViewController;
     split.origReelsParent = reels.parentViewController;
+    split.origHomeSuperview = home.viewIfLoaded.superview;
+    split.origReelsSuperview = reels.viewIfLoaded.superview;
+    split.origHomeFrame = home.viewIfLoaded ? home.viewIfLoaded.frame : CGRectZero;
+    split.origReelsFrame = reels.viewIfLoaded ? reels.viewIfLoaded.frame : CGRectZero;
+    split.origSharedNav = sharedNav;
+    split.origSharedNavVCs = sharedNavVCs;
     split.modalPresentationStyle = UIModalPresentationFullScreen;
     activeSplitVC = split;
     [host presentViewController:split animated:YES completion:nil];
@@ -531,6 +680,10 @@ void RSInstallSplit(void) {
     mutedBySplit = NSHashTable.weakObjectsHashTable;
     RKReplace(objc_getClass("FBTabBarAndContentViewController"),
         "setContentViewController:", "v24@0:8@16", (IMP)onSetContentVC, &origSetContentIMP);
+    RKReplace(objc_getClass("FBNewsFeedViewController"),
+        "viewDidAppear:", "v20@0:8B16", (IMP)onNewsAppear, &origNewsAppearIMP);
+    RKReplace(objc_getClass("FBVideoHomeViewController"),
+        "viewDidAppear:", "v20@0:8B16", (IMP)onVideoHomeAppear, &origVideoHomeAppearIMP);
     Class secMgr = objc_getClass("FBAppSectionManager");
     RKReplace(secMgr, "_evictTabViewControllers", "v16@0:8", (IMP)onEvictTabs, &origEvictIMP);
     RKReplace(secMgr, "evictStaleViewControllers", "v16@0:8", (IMP)onEvictStale, &origEvictStaleIMP);
