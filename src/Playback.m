@@ -1436,7 +1436,19 @@ static __attribute__((ns_returns_retained)) id onShortsModelInit(__attribute__((
 static void onCompStart(id ctrl,SEL cmd,id video,NSInteger pos,id analytics,id p) {
     if (compStartIMP) ((void(*)(id,SEL,id,NSInteger,id,id))compStartIMP)(ctrl,cmd,video,pos,analytics,p);
     id comp=obj(ctrl,"component");
-    if (comp) extractMeta(obj(comp,"storyFragment"),obj(comp,"fragment"),obj(p,"currentVideoPlaybackItem"),nil);
+    if (comp) {
+        id story=obj(comp,"storyFragment");
+        id frag=obj(comp,"fragment");
+        id item=obj(p,"currentVideoPlaybackItem");
+        extractMeta(story,frag,item,nil);
+        id session=obj(comp,"session");
+        NSString *vid=keyFor(p) ?: numericID(obj(frag,"graphQLID"));
+        if (session && vid.length) {
+            double dur=number(p,"duration");
+            NSString *sid=numericID(obj(story,"graphQLID"));
+            RSDanmakuRegisterSession(session,vid,dur,sid);
+        }
+    }
 }
 static void onCompPause(id ctrl,SEL cmd,id p) {
     if (compPauseIMP) ((void(*)(id,SEL,id))compPauseIMP)(ctrl,cmd,p);
