@@ -3,6 +3,8 @@
 #import "PlaybackRules.h"
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreVideo/CoreVideo.h>
 
 static NSString *const savedKey=@"ReelKit579.lastReel";
 static NSString *const historyKey=@"ReelKit579.history";
@@ -231,16 +233,48 @@ static void markThumbAttemptFinished(NSString *clip){
         [inFlightThumbs removeObject:clip];
     });
 }
-static NSURL *firstProgressiveURL(NSArray<NSURL *> *urls){
-    NSURL *fallback=nil;
-    for (NSURL *u in urls) {
-        if (![u isKindOfClass:NSURL.class] || ![u.scheme.lowercaseString isEqual:@"https"]) continue;
-        NSString *ext=u.pathExtension.lowercaseString;
-        if ([ext isEqual:@"m3u8"] || [ext isEqual:@"mpd"]) continue;
-        if ([ext isEqual:@"mp4"]) return u;
-        if (!fallback) fallback=u;
+static void postThumbReady(NSString *safe){
+    dispatch_async(dispatch_get_main_queue(),^{
+        [NSNotificationCenter.defaultCenter postNotificationName:@"RSHistoryThumbReady" object:safe];
+    });
+}
+// Runs on thumbQueue only. Tries the saved time, then slightly earlier, then the start.
+static UIImage *generateFrame(AVAsset *asset,double target){
+    if (!asset) return nil;
+    double tries[3]={target,MAX(0,target-1.0),0.0};
+    for (int i=0;i<3;i++) {
+        if (i>0 && tries[i]==tries[i-1]) continue;
+        AVAssetImageGenerator *gen=[[AVAssetImageGenerator alloc] initWithAsset:asset];
+        gen.appliesPreferredTrackTransform=YES;
+        gen.maximumSize=CGSizeMake(252,384);
+        gen.requestedTimeToleranceBefore=CMTimeMakeWithSeconds(i==0?0.35:1.0,600);
+        gen.requestedTimeToleranceAfter=CMTimeMakeWithSeconds(i==0?0.35:1.0,600);
+        CGImageRef cg=[gen copyCGImageAtTime:CMTimeMakeWithSeconds(tries[i],600) actualTime:NULL error:nil];
+        if (cg) {
+            UIImage *img=[UIImage imageWithCGImage:cg];
+            CGImageRelease(cg);
+            return img;
+        }
     }
-    return fallback;
+    return nil;
+}
+// Runs on thumbQueue only.
+static BOOL storeThumb(NSString *safe,UIImage *img,double seconds,BOOL isFallback){
+    UIImage *small=renderOptimizedThumb(img);
+    NSData *jpeg=small ? UIImageJPEGRepresentation(small,0.66) : nil;
+    if (!jpeg.length) return NO;
+    [NSFileManager.defaultManager createDirectoryAtPath:thumbsDirectory() withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path=thumbPathForID(safe);
+    if (!path || ![jpeg writeToFile:path options:NSDataWritingAtomic error:nil]) return NO;
+    [thumbCache setObject:small forKey:safe cost:(NSUInteger)(small.size.width*small.size.height*4)];
+    @synchronized(thumbState) {
+        NSMutableDictionary *st=thumbEntryLocked(safe,YES);
+        st[@"hasFile"]=@(YES);
+        st[@"savedAt"]=@(isfinite(seconds)?seconds:0.0);
+        st[@"isFallback"]=@(isFallback);
+    }
+    postThumbReady(safe);
+    return YES;
 }
 static void captureThumbFromAsset(NSString *clip,AVAsset *asset,double seconds,NSURL *fallbackURL,BOOL allowFallbackURL){
     NSString *safe=numericID(clip);
@@ -250,38 +284,8 @@ static void captureThumbFromAsset(NSString *clip,AVAsset *asset,double seconds,N
     dispatch_async(thumbQueue,^{
         if ([inFlightThumbs containsObject:safe]) return;
         [inFlightThumbs addObject:safe];
-        UIImage *img=nil;
-        if (asset) {
-            AVAssetImageGenerator *gen=[[AVAssetImageGenerator alloc] initWithAsset:asset];
-            gen.appliesPreferredTrackTransform=YES;
-            gen.maximumSize=CGSizeMake(126,192);
-            gen.requestedTimeToleranceBefore=CMTimeMake(1,2);
-            gen.requestedTimeToleranceAfter=CMTimeMake(1,2);
-            CGImageRef cg=[gen copyCGImageAtTime:CMTimeMakeWithSeconds(target,600) actualTime:NULL error:nil];
-            if (cg) {
-                img=[UIImage imageWithCGImage:cg];
-                CGImageRelease(cg);
-            }
-        }
-        if (img) {
-            UIImage *small=renderOptimizedThumb(img);
-            NSData *jpeg=small ? UIImageJPEGRepresentation(small,0.62) : nil;
-            if (jpeg.length) {
-                [NSFileManager.defaultManager createDirectoryAtPath:thumbsDirectory() withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *path=thumbPathForID(safe);
-                if (path && [jpeg writeToFile:path options:NSDataWritingAtomic error:nil]) {
-                    [thumbCache setObject:small forKey:safe cost:(NSUInteger)(small.size.width*small.size.height*4)];
-                    @synchronized(thumbState) {
-                        NSMutableDictionary *st=thumbEntryLocked(safe,YES);
-                        st[@"hasFile"]=@(YES);
-                        st[@"savedAt"]=@(target);
-                        st[@"isFallback"]=@(NO);
-                    }
-                }
-            }
-            [inFlightThumbs removeObject:safe];
-            return;
-        }
+        UIImage *img=generateFrame(asset,target);
+        if (img && storeThumb(safe,img,target,NO)) { [inFlightThumbs removeObject:safe]; return; }
         if (allowFallbackURL && fallbackURL && [fallbackURL.scheme.lowercaseString isEqual:@"https"]) {
             NSURLSessionDataTask *task=[NSURLSession.sharedSession dataTaskWithURL:fallbackURL completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
                 if (data.length && !err) {
@@ -296,42 +300,117 @@ static void captureThumbFromAsset(NSString *clip,AVAsset *asset,double seconds,N
         [inFlightThumbs removeObject:safe];
     });
 }
+// Tries every saved playback URL (progressive MP4 first, then HLS) on the utility queue.
+static void captureThumbFromURLs(NSString *clip,NSArray<NSURL *> *urls,double seconds,NSURL *coverURL,BOOL allowCover){
+    NSString *safe=numericID(clip);
+    if (!safe.length || (!urls.count && !coverURL)) return;
+    ensureMetaAndThumbStores();
+    double target=(isfinite(seconds) && seconds>=0)?seconds:0.0;
+    NSMutableArray<NSURL *> *ordered=[NSMutableArray array];
+    for (NSURL *u in urls) if ([u.pathExtension.lowercaseString isEqual:@"mp4"]) [ordered addObject:u];
+    for (NSURL *u in urls) if (![ordered containsObject:u] && ![u.pathExtension.lowercaseString isEqual:@"mpd"]) [ordered addObject:u];
+    dispatch_async(thumbQueue,^{
+        if ([inFlightThumbs containsObject:safe]) return;
+        [inFlightThumbs addObject:safe];
+        NSUInteger n=0;
+        for (NSURL *u in ordered) {
+            if (n++>=3) break;
+            UIImage *img=generateFrame([AVURLAsset URLAssetWithURL:u options:nil],target);
+            if (img && storeThumb(safe,img,target,NO)) { [inFlightThumbs removeObject:safe]; return; }
+        }
+        if (allowCover && coverURL && [coverURL.scheme.lowercaseString isEqual:@"https"]) {
+            NSURLSessionDataTask *task=[NSURLSession.sharedSession dataTaskWithURL:coverURL completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+                if (data.length && !err) {
+                    UIImage *cover=[UIImage imageWithData:data];
+                    if (cover) writeThumbImageAsync(safe,cover,0.0,YES);
+                }
+                markThumbAttemptFinished(safe);
+            }];
+            [task resume];
+            return;
+        }
+        [inFlightThumbs removeObject:safe];
+    });
+}
+// The decoded frame FNF last pushed to the screen: exactly the paused picture, no UI overlay.
+static CVPixelBufferRef copyLastDisplayedBuffer(id playback){
+    if (!playback) return NULL;
+    NSMutableArray *queue=[NSMutableArray array];
+    id layer=obj(playback,"playerLayer");
+    if (layer) [queue addObject:layer];
+    id engine=obj(playback,"displayEngine");
+    id elayer=obj(engine,"layer");
+    if (elayer) [queue addObject:elayer];
+    int visited=0;
+    while (queue.count && visited++<24) {
+        id l=queue.firstObject;[queue removeObjectAtIndex:0];
+        if (RKMatch(l,"lastDisplayedPixelBuffer","^{__CVBuffer}16@0:8")) {
+            CVPixelBufferRef pb=((CVPixelBufferRef(*)(id,SEL))objc_msgSend)(l,sel_registerName("lastDisplayedPixelBuffer"));
+            if (pb) return (CVPixelBufferRef)CFRetain(pb);
+        }
+        if ([l isKindOfClass:CALayer.class]) for (id sub in ((CALayer *)l).sublayers) [queue addObject:sub];
+    }
+    return NULL;
+}
+static void storeThumbFromBuffer(NSString *safe,CVPixelBufferRef pb,double seconds){
+    ensureMetaAndThumbStores();
+    dispatch_async(thumbQueue,^{
+        static CIContext *ctx;
+        static dispatch_once_t once;
+        dispatch_once(&once,^{ ctx=[CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@NO}]; });
+        CIImage *ci=[CIImage imageWithCVPixelBuffer:pb];
+        CGImageRef cg=ci?[ctx createCGImage:ci fromRect:ci.extent]:NULL;
+        CFRelease(pb);
+        if (!cg) return;
+        UIImage *img=[UIImage imageWithCGImage:cg];
+        CGImageRelease(cg);
+        storeThumb(safe,img,seconds,NO);
+    });
+}
 static void captureThumbForPlayback(NSString *clip,id playback,double seconds,BOOL forcePause,NSArray<NSURL *> *urls){
     NSString *safe=numericID(clip);
     if (!safe.length || !RSOn(@"resume")) return;
     ensureMetaAndThumbStores();
     double now=clockNow();
-    BOOL hasFile=NO,isFallback=NO;
+    BOOL hasFile=NO;
     @synchronized(thumbState) {
         NSMutableDictionary *st=thumbEntryLocked(safe,YES);
         hasFile=[st[@"hasFile"] boolValue];
-        isFallback=[st[@"isFallback"] boolValue];
+        BOOL isFallback=[st[@"isFallback"] boolValue];
         double savedAt=[st[@"savedAt"] doubleValue];
         double lastAttempt=[st[@"lastAttempt"] doubleValue];
         if (!rsShouldCaptureThumb(hasFile,isFallback,savedAt,seconds,forcePause,now,lastAttempt)) return;
         if (forcePause && isfinite(lastAttempt) && now-lastAttempt<0.25) return;
         st[@"lastAttempt"]=@(now);
     }
-    UIImage *shot=nil;
     if (NSThread.isMainThread && playback) {
+        CVPixelBufferRef pb=copyLastDisplayedBuffer(playback);
+        if (pb) { storeThumbFromBuffer(safe,pb,seconds); return; }
         @try {
             id raw=obj(playback,"currentScreenshot");
-            if ([raw isKindOfClass:UIImage.class] && ((UIImage *)raw).size.width>1 && ((UIImage *)raw).size.height>1)
-                shot=raw;
-        } @catch (NSException *exc) {
-            shot=nil;
-        }
+            if ([raw isKindOfClass:UIImage.class] && ((UIImage *)raw).size.width>1 && ((UIImage *)raw).size.height>1) {
+                writeThumbImageAsync(safe,raw,seconds,NO);
+                return;
+            }
+        } @catch (NSException *exc) {}
     }
-    if (shot) {
-        writeThumbImageAsync(safe,shot,seconds,NO);
-        return;
-    }
-    NSURL *mp4=firstProgressiveURL(urls);
-    AVURLAsset *asset=mp4 ? [AVURLAsset URLAssetWithURL:mp4 options:nil] : nil;
     NSURL *cover=(!hasFile) ? cachedMeta(safe)[@"thumbURL"] : nil;
-    if (asset || cover) {
-        captureThumbFromAsset(safe,asset,seconds,cover,cover!=nil);
+    captureThumbFromURLs(safe,urls,seconds,cover,cover!=nil);
+}
+// Backfills rows saved before thumbnails existed (or whose capture failed) from their saved URLs.
+static void requestHistoryThumb(NSString *clip,NSArray<NSURL *> *urls,double seconds){
+    NSString *safe=numericID(clip);
+    if (!safe.length || !urls.count) return;
+    ensureMetaAndThumbStores();
+    double now=clockNow();
+    @synchronized(thumbState) {
+        NSMutableDictionary *st=thumbEntryLocked(safe,YES);
+        if ([st[@"hasFile"] boolValue]) return;
+        double last=[st[@"lazyAttempt"] doubleValue];
+        if (isfinite(last) && last>0 && now-last<45) return;
+        st[@"lazyAttempt"]=@(now);
     }
+    captureThumbFromURLs(safe,urls,seconds,cachedMeta(safe)[@"thumbURL"],YES);
 }
 static void deleteThumbForID(NSString *clip){
     NSString *safe=numericID(clip);
@@ -1108,6 +1187,20 @@ void RSOpenLast(void) {
     clear.tintColor=RSFBText();
     [clear setTitleTextAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:15 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
     self.navigationItem.rightBarButtonItem=clear;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(thumbReady:) name:@"RSHistoryThumbReady" object:nil];
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)thumbReady:(NSNotification *)note {
+    NSString *vid=note.object;
+    if (![vid isKindOfClass:NSString.class]) return;
+    for (NSUInteger i=0;i<self.items.count;i++) {
+        if ([self.items[i][@"id"] isEqual:vid]) {
+            NSIndexPath *ip=[NSIndexPath indexPathForRow:i inSection:0];
+            if ([self.tableView.indexPathsForVisibleRows containsObject:ip])
+                [self.tableView reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
+            break;
+        }
+    }
 }
 - (void)goBack {[self.navigationController popViewControllerAnimated:YES];}
 - (void)viewWillAppear:(BOOL)animated {
@@ -1181,7 +1274,10 @@ void RSOpenLast(void) {
             __weak RSHistoryRowCell *weakCell=cell;
             dispatch_async(thumbQueue,^{
                 UIImage *diskImg=[UIImage imageWithContentsOfFile:path];
-                if (!diskImg) return;
+                if (!diskImg) {
+                    requestHistoryThumb(vid,urlsFromEntry(entry),[entry[@"seconds"] doubleValue]);
+                    return;
+                }
                 NSUInteger cost=(NSUInteger)(diskImg.size.width*diskImg.size.height*4);
                 [thumbCache setObject:diskImg forKey:vid cost:cost];
                 dispatch_async(dispatch_get_main_queue(),^{
