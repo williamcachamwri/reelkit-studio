@@ -395,12 +395,13 @@ BOOL RKFallbackPiPIsActive(void) {
     if (next) {
         RSDanmakuTriggerFetchForCurrent();
         NSUInteger count=RSDanmakuCountForCurrent();
+        NSString *diag=RSDanmakuDiagSummary();
         if (count>0) {
             notifyUser(sender.superview,[NSString stringWithFormat:@"Đã bật đạn mạc (%lu bình luận).", (unsigned long)count]);
         } else if (RSDanmakuIsFetchingCurrent()) {
-            notifyUser(sender.superview,@"Đã bật đạn mạc — đang tải bình luận cho Reel này…");
+            notifyUser(sender.superview,[NSString stringWithFormat:@"Đang tải bình luận… (%@)", diag]);
         } else {
-            notifyUser(sender.superview,@"Đã bật đạn mạc. Chưa có bình luận — thử mở mục bình luận của Reel.");
+            notifyUser(sender.superview,[NSString stringWithFormat:@"Chưa có bình luận (%@). Thử mở bình luận Reel.", diag]);
         }
     } else {
         notifyUser(sender.superview,@"Đã tắt đạn mạc.");
