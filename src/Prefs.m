@@ -16,7 +16,8 @@ double RSNumber(NSString *key) {return number(key).doubleValue;}
 void RSInitialize(void) {
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *s=[@{@"downloads":@YES,@"mini":@(![d boolForKey:@"ReelKit579.disableMini"]),
-        @"seek":@YES,@"speed":@1,@"keepReels":@YES,@"keepFeed":@YES,@"links":@YES} mutableCopy];
+        @"seek":@YES,@"speed":@1,@"keepReels":@YES,@"keepFeed":@YES,@"links":@YES,
+        @"qsGallery":@YES,@"qsAllowScreenshot":@YES} mutableCopy];
     NSDictionary *persisted=[d dictionaryForKey:group];
     for (NSString *key in persisted) if ([persisted[key] isKindOfClass:NSNumber.class]) s[key]=persisted[key];
     if (![s[@"speed"] doubleValue] || [s[@"speed"] doubleValue]<.5 || [s[@"speed"] doubleValue]>3) s[@"speed"]=@1;
