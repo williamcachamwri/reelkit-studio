@@ -362,6 +362,7 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
     objc_setAssociatedObject(vc,&cfgButtonKey,cfg,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
+    RSPlayerSaveBeforeHide(vc);
     RKMiniWillDisappear(vc);
     if (willDisappearIMP) ((void(*)(id,SEL,BOOL))willDisappearIMP)(vc,cmd,animated);
 }
