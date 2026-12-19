@@ -1,10 +1,13 @@
-"""Build an ad-hoc test IPA from the exact user-supplied 579.0.0 input, on macOS."""
+"""Build an ad-hoc test IPA from a reviewed Facebook 579.0.0 or 590.1.0 input, on macOS."""
 import hashlib, os, plistlib, shutil, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 source=Path(sys.argv[1]).resolve()
 dest=Path(sys.argv[2]).resolve()
 library=Path(__file__).resolve().parent.parent/'build/ReelKit.dylib'
-expected='a0efb3c0b3344e7a76ed4e9f7d01132f8bc4218058efedfcfa3269d7aaa3e9eb'
+supported={
+    'a0efb3c0b3344e7a76ed4e9f7d01132f8bc4218058efedfcfa3269d7aaa3e9eb': '1068430959',
+    'd71dbd156a190d1b39b58fafc863dcf5f4bbe0351a9efd75dd9470e30ec6c99e': '1136033637',
+}
 root='Payload/Facebook.app/'
 def check(value,label):
     if not value: raise ValueError(label)
@@ -16,7 +19,9 @@ def digest(path):
         for chunk in iter(lambda: fp.read(1024*1024),b''):h.update(chunk)
         return h.hexdigest()
 check(not dest.exists() and dest.suffix=='.ipa','choose a new .ipa file')
-check(digest(source)==expected,'input is not the reviewed 579.0.0 archive')
+source_hash=digest(source)
+check(source_hash in supported,'input is not a reviewed Facebook 579.0.0 or 590.1.0 archive')
+expected_build=supported[source_hash]
 run('codesign','--verify','--strict',library)
 with tempfile.TemporaryDirectory(dir=dest.parent) as folder, zipfile.ZipFile(source) as z:
     base=Path(folder);app=base/root
@@ -28,7 +33,7 @@ with tempfile.TemporaryDirectory(dir=dest.parent) as folder, zipfile.ZipFile(sou
         with z.open(i) as src, path.open('xb') as out:shutil.copyfileobj(src,out)
         path.chmod((i.external_attr>>16)&0o777 or 0o644)
     info=plistlib.loads((app/'Info.plist').read_bytes())
-    check(info['CFBundleVersion']=='1068430959' and 'audio' in info['UIBackgroundModes'],'wrong build')
+    check(info['CFBundleVersion']==expected_build and 'audio' in info['UIBackgroundModes'],'wrong build')
     main=app/'Facebook'
     data=bytearray(main.read_bytes())
     check(data[:8]==bytes.fromhex('cffaedfe0c000001'),'not arm64')
