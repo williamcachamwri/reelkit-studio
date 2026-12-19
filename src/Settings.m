@@ -264,7 +264,9 @@ void RSNotice(NSString *message) {
             @[@"quickHD",@"Tải nhanh mặc định HD",@"bolt"],
             @[@"cleanReels",@"Ẩn caption và nút tương tác",@"eye.slash"],
             @[@"sdr",@"Tắt HDR khi phát video",@"sun.max"],
-            @[@"keepReels",@"Chống tự làm mới Reels",@"pause.rectangle"]]],
+            @[@"keepReels",@"Chống tự làm mới Reels",@"pause.rectangle"],
+            @[@"split",@"Chia đôi Home và Reels",@"rectangle.split.1x2"],
+            @[@"splitButton",@"Hiện nút chia đôi trên Reels",@"rectangle.split.1x2.fill"]]],
         @[@"Bảng tin và quảng cáo",
           @"Áp dụng cho nội dung tải tiếp theo. Bạn vẫn có thể kéo xuống để làm mới.",@[
             @[@"keepFeed",@"Giữ vị trí Bảng tin",@"list.bullet.rectangle"],
@@ -339,7 +341,7 @@ void RSNotice(NSString *message) {
     cell.iconView.tintColor=RSFBText();
     cell.titleLabel.text=title;
     cell.titleLabel.textColor=RSFBText();
-    BOOL isNav=[@[@"speed",@"timer",@"order",@"history",@"open",@"resetTile"] containsObject:key];
+    BOOL isNav=[@[@"speed",@"timer",@"order",@"history",@"open",@"resetTile",@"split"] containsObject:key];
     cell.toggle.hidden=isNav;
     cell.valueLabel.hidden=YES;
     if (isNav) {
@@ -382,6 +384,10 @@ void RSNotice(NSString *message) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ReelKit579.tile"];
         [NSNotificationCenter.defaultCenter postNotificationName:@"RSResetTile" object:nil];
         RSNotice(@"Đã đặt lại cửa sổ nhỏ.");return;
+    }
+    if ([key isEqual:@"split"]) {
+        [self dismissViewControllerAnimated:YES completion:^{ RSPresentSplit(); }];
+        return;
     }
     BOOL speed=[key isEqual:@"speed"];
     if (!speed && ![key isEqual:@"timer"]) return;
