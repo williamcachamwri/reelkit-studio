@@ -22,6 +22,8 @@ static NSCache<NSString *,UIImage *> *thumbCache;
 static NSMutableDictionary<NSString *,NSMutableDictionary *> *thumbState;
 static NSMutableSet<NSString *> *inFlightThumbs;
 static dispatch_queue_t thumbQueue;
+static __weak id lastPiPPlayer;
+static double lastPiPArmAt;
 static NSDictionary *previousLaunch,*requested;
 static double requestExpires;
 static double resumeGraceUntil;
@@ -1349,6 +1351,12 @@ void RSPlayerHidden(UIViewController *vc) {
     [s saveNow:YES];[s releaseBackground];
     s.visible=NO;s.player=nil;s.clip=nil;
 }
+BOOL RSIsReelsVisible(void) {
+    for (RSPlaybackSession *s in sessions.allObjects) {
+        if (s.visible && s.owner.viewIfLoaded.window != nil) return YES;
+    }
+    return NO;
+}
 void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
     if (!NSThread.isMainThread || !p || !vc) return;
     RSPlaybackSession *s=state(vc);
@@ -1367,6 +1375,12 @@ void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
     if (requested && clockNow()>requestExpires) requested=nil;
     if (requested || previousLaunch) restorePosition(s,requested ?: previousLaunch);
     [s configure];
+    if (RSOn(@"autoPiP") && !RSSplitIsActive() && yes(p,"isPlaying") &&
+        (lastPiPPlayer!=p || clockNow()-lastPiPArmAt>=1.2)) {
+        lastPiPPlayer=p;
+        lastPiPArmAt=clockNow();
+        RSPrepareAutoPiP(p);
+    }
     if (clockNow()-s.lastWrite>=2) [s save];
 }
 
@@ -1626,6 +1640,10 @@ void RSInstallPlayback(void) {
             if (!becoming) {
                 s.pinnedOffsetY=scroll.contentOffset.y;
                 s.hasPinnedOffset=YES;
+                if ([note.name isEqual:UIApplicationWillResignActiveNotification] &&
+                    RSOn(@"autoPiP") && !RSSplitIsActive() && s.player && canChange(s.player)) {
+                    RSPrepareAutoPiP(s.player);
+                }
             } else if (RSOn(@"keepReels") && s.hasPinnedOffset) {
                 restorePinnedIfNeeded(s,6);
             }
