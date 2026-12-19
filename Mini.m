@@ -6,7 +6,7 @@
 
 static IMP oldProgress,oldStart,oldPull;
 static NSMapTable<Class,NSValue *> *oldSelectMap,*oldPointMap,*oldTapMap;
-static char sessionKey, ownerKey, pendingKey;
+static char sessionKey, ownerKey, pendingKey, historyOwnedKey;
 static const char *pointMethod="_selectTabBarItemAtPointIfPossible:";
 static const char *pointEncoding="v32@0:8{CGPoint=dd}16";
 static NSArray<NSString *> *tabBarClassNames(void) {
@@ -113,7 +113,9 @@ static NSArray<NSURL *> *sources(id playback,id item) {
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,strong) NSTimer *controlsTimer;
 @property(nonatomic) NSUInteger index,generation;
-@property(nonatomic) double seen,position,resumeTime,resumeAt,started,refreshUntil,leftAt;
+@property(nonatomic) double seen,position,resumeTime,resumeAt,started,refreshUntil,leftAt,pinMiniUntil;
+@property(nonatomic,copy) NSString *historyLaunchClip;
+@property(nonatomic) double historyLaunchExpires;
 @property(nonatomic) BOOL playing,muted,pausedByUser,controlsVisible,manual,restoring,visible,away,waiting,startedMini,poppedBack;
 @property(nonatomic) CGFloat customWidth;
 @property(nonatomic) CGPoint customCenter;
@@ -202,6 +204,8 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     self.waiting=NO;self.startedMini=NO;self.pausedByUser=NO;self.controlsVisible=NO;
 }
 - (void)close {
+    self.pinMiniUntil=0;
+    self.historyLaunchClip=nil;
     [self clear]; self.urls=nil;self.playing=NO;self.resumeID=nil;
 }
 - (void)scheduleHideControls {
@@ -504,6 +508,8 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     if (self.clip.length) {
         NSString *clip=self.clip;
         self.resumeID=clip;
+        self.pinMiniUntil=0;
+        self.historyLaunchClip=nil;
         self.resumeTime=self.startedMini?RKTime(CMTimeGetSeconds(self.player.currentTime),self.position):self.position;
         self.resumeAt=now();
         UIApplication *app=UIApplication.sharedApplication;
@@ -552,6 +558,10 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     self.seen=now();self.playing=YES;self.muted=boolean(playback,"mute");
     if (RKMatch(playback,"currentVideoTime","d16@0:8"))
         self.position=RKTime(((double(*)(id,SEL))objc_msgSend)(playback,sel_registerName("currentVideoTime")),self.position);
+    if (self.historyLaunchClip.length && now()<=self.historyLaunchExpires && [self.historyLaunchClip isEqual:key] && self.owner) {
+        objc_setAssociatedObject(self.owner,&historyOwnedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        self.historyLaunchClip=nil;
+    }
     if (self.resumeID) [self finishReturn];
 }
 - (void)leave {
@@ -619,11 +629,24 @@ BOOL RKCurrentReelInfo(NSString **clipOut, NSArray<NSURL *> **urlsOut, double *p
     if (windowOut) *windowOut=s.window ?: activeKeyWindow();
     return s.urls.count>0;
 }
+void RKMarkHistoryLaunch(NSString *videoID) {
+    if (!videoID.length) return;
+    RKMiniSession *s=lastSession ?: session(activeKeyWindow(),YES);
+    if (!s) return;
+    s.historyLaunchClip=videoID;
+    s.historyLaunchExpires=now()+20.0;
+}
 void RKMiniAppear(UIViewController *vc) {
     UIWindow *w=vc.viewIfLoaded.window ?: activeKeyWindow();
     RKMiniSession *s=session(w,YES);
     if (!s) return;
     lastSession=s;
+    // Backing out of a History Reel can briefly expose the underlying Reels tab.
+    // Keep the pinned History Mini Player alive instead of letting that tab swallow it.
+    if (s.pinMiniUntil>now() && s.owner!=vc && (s.away || s.tile)) {
+        if (s.tile) [w bringSubviewToFront:s.tile];
+        return;
+    }
     if (s.away) [s back:NO];
     if (s.owner!=vc) {s.origin=nil;s.bar=nil;s.urls=nil;s.clip=nil;s.playing=NO;s.playback=nil;s.pushedOwner=nil;s.poppedBack=NO;}
     s.owner=vc; s.visible=YES;
@@ -671,7 +694,14 @@ void RKMiniDisappear(UIViewController *vc) {
         }
     }
     if (!s.clip.length || !s.urls.count || (!s.playing && now()-s.seen>=45)) return;
-    BOOL pushedOver=vc.navigationController &&
+    BOOL fromHistory=objc_getAssociatedObject(vc,&historyOwnedKey)!=nil ||
+                     (s.historyLaunchClip.length && now()<=s.historyLaunchExpires && [s.historyLaunchClip isEqual:s.clip]);
+    objc_setAssociatedObject(vc,&historyOwnedKey,nil,OBJC_ASSOCIATION_ASSIGN);
+    if (fromHistory) {
+        s.pinMiniUntil=now()+3.0;
+        s.historyLaunchClip=nil;
+    }
+    BOOL pushedOver=!fromHistory && vc.navigationController &&
                     [vc.navigationController.viewControllers containsObject:vc] &&
                     vc.navigationController.topViewController!=vc;
     s.pushedOwner=pushedOver?vc:nil;
@@ -683,7 +713,7 @@ void RKMiniDisappear(UIViewController *vc) {
     NSUInteger token=++s.generation;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         UIWindow *active=s.window ?: activeKeyWindow();
-        if (token==s.generation && s.away && !s.visible && !hasPiP() &&
+        if (token==s.generation && s.away && (!s.visible || s.pinMiniUntil>now()) && !hasPiP() &&
             active.windowScene.activationState==UISceneActivationStateForegroundActive) {
             [s show];
         }
