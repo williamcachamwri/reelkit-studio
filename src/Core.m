@@ -59,10 +59,15 @@ static BOOL paid(id model) {
 
 // On this arm64 build the nontrivial C++ value is indirect in x2.
 // Forward its address unchanged. Never construct, retain or destroy its contents.
-static IMP duringPiP,initTree,skipSeed,tryInsert,watch,storyAsync,storySync,storyPre,storyStart;
+static IMP duringPiP,initTree,initTree590,skipSeed,tryInsert,tryInsert590,watch,storyAsync,storySync,storyPre,storyStart;
 extern BOOL RSFilterModel(id model);
 static id filteredInit(id self, SEL cmd, void *indirect) {
     id model=((id(*)(id,SEL,void *))initTree)(self,cmd,indirect);
+    if (paid(model) || RSFilterModel(model)) { [model release]; return nil; }
+    return model;
+}
+static id filteredInit590(id self, SEL cmd, void *indirect) {
+    id model=((id(*)(id,SEL,void *))initTree590)(self,cmd,indirect);
     if (paid(model) || RSFilterModel(model)) { [model release]; return nil; }
     return model;
 }
@@ -74,6 +79,9 @@ static BOOL skip(id self,SEL cmd,id fragment,id seed) {
 }
 static void insert(id self,SEL cmd) {
     if (!RKOn(RKReels)) ((void(*)(id,SEL))tryInsert)(self,cmd);
+}
+static void insert590(id self,SEL cmd,id videoID,BOOL afterSelected) {
+    if (!RKOn(RKReels)) ((void(*)(id,SEL,id,BOOL))tryInsert590)(self,cmd,videoID,afterSelected);
 }
 static id items(id self, SEL cmd) {
     return RKOn(RKWatch) ? @[] : ((id(*)(id,SEL))watch)(self,cmd);
@@ -91,9 +99,13 @@ void RKInstall(void) {
     RKReplace(objc_getClass("_TtC11FBUddConfig11FBUddConfig"),"skipInstreamAdDuringPip","B16@0:8",(IMP)skipPiP,&duringPiP);
     Class model=objc_getClass("FBMemModelObject");
     const char *tree="@72@0:8{FBPandoTree={shared_ptr<pando::graphstore::GSPandoTree>=^{GSPandoTree}^{__shared_weak_count}}{shared_ptr<facebook::mobile::graphstore::conversion::CacheForFragment>=^{CacheForFragment}^{__shared_weak_count}}@{weak_ptr<pando::ActiveFieldsProvider>=^{ActiveFieldsProvider}^{__shared_weak_count}}}16";
+    const char *tree590="@80@0:8{FBPandoTree={shared_ptr<pando::graphstore::GSPandoTree>=^{GSPandoTree}^{__shared_weak_count}}{shared_ptr<facebook::mobile::graphstore::conversion::CacheForFragment>=^{CacheForFragment}^{__shared_weak_count}}@{SubscribingActiveFieldsProviderCache={os_unfair_lock_s=I}{weak_ptr<pando::ActiveFieldsProvider>=^{ActiveFieldsProvider}^{__shared_weak_count}}}}16";
     RKReplace(model,"initWithFBPandoTree:",tree,(IMP)filteredInit,&initTree);
+    RKReplace(model,"initWithFBPandoTree:",tree590,(IMP)filteredInit590,&initTree590);
     RKReplace(objc_getClass("FBShortsCustomAsyncAdsQueryController"),"_shouldSkipFragment:seedAdId:","B32@0:8@16@24",(IMP)skip,&skipSeed);
-    RKReplace(objc_getClass("FBSFDChainingAdFetchTrigger"),"_tryInsertAd","v16@0:8",(IMP)insert,&tryInsert);
+    Class chainingTrigger=objc_getClass("FBSFDChainingAdFetchTrigger");
+    RKReplace(chainingTrigger,"_tryInsertAd","v16@0:8",(IMP)insert,&tryInsert);
+    RKReplace(chainingTrigger,"_tryInsertAdForCurrentVideoID:afterSelectedEpisode:","v28@0:8@16B24",(IMP)insert590,&tryInsert590);
     RKReplace(objc_getClass("FBVideoFeedAdsPool"),"insertedItems","@16@0:8",(IMP)items,&watch);
     Class stories=objc_getClass("FBSnacksAdsPaginatingFetcher");
     RKReplace(stories,"startFetch:organicConsumption:","v28@0:8@16i24",(IMP)start,&storyStart);
