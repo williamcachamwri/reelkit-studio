@@ -35,5 +35,11 @@ int main(void) {
     assert(rsSplitRatioFromTouch(100, 120, 59, 34, 30) == 0.5);
     assert(rsSplitRatioFromTouch(NAN, 844, 59, 34, 30) == 0.5);
 
-    puts("PASS split ratio clamping, pane bounds, safe areas and touch mapping");
+    double fitHalf = rsSplitAspectFitScale(393, 360, 393, 852);
+    assert(fabs(fitHalf - (360.0 / 852.0)) < 0.001);
+    assert(rsSplitAspectFitScale(393, 900, 393, 852) == 1.0);
+    assert(rsSplitAspectFitScale(0, 360, 393, 852) == 1.0);
+    assert(rsSplitAspectFitScale(393, 20, 393, 852) == 0.1);
+
+    puts("PASS split ratio clamping, pane bounds, safe areas, aspect-fit scale and touch mapping");
 }
