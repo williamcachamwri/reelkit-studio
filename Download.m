@@ -186,6 +186,43 @@ static void choose(UIViewController *vc,id p,NSURL *image) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
     anchor(sheet,parent.view); [parent presentViewController:sheet animated:YES completion:nil];
 }
+static UIImage *largestVisibleImage(UIView *v,UIView *root,int *remaining,CGFloat *bestArea) {
+    if (--*remaining<0 || v.hidden || v.alpha<.05) return nil;
+    UIImage *best=nil;
+    if ([v isKindOfClass:UIImageView.class] && visible(v,root)) {
+        UIImageView *iv=(UIImageView *)v;
+        CGRect f=[v convertRect:v.bounds toView:root];
+        CGFloat area=f.size.width*f.size.height;
+        if (iv.image && f.size.width>=200 && f.size.height>=260 && area>*bestArea) {
+            *bestArea=area;
+            best=iv.image;
+        }
+    }
+    for (UIView *sub in v.subviews.reverseObjectEnumerator) {
+        UIImage *cand=largestVisibleImage(sub,root,remaining,bestArea);
+        if (cand) best=cand;
+        if (*remaining<=0) break;
+    }
+    return best;
+}
+static void shareImage(UIViewController *vc,UIImage *image) {
+    if (!RSOn(@"downloads")) {RSNotice(@"Bật chức năng tải trong ReelKit.");return;}
+    UIWindow *host=vc.viewIfLoaded.window;
+    UIViewController *parent=presenter(host);
+    if (!host || !parent || !image) return;
+    NSData *data=UIImageJPEGRepresentation(image,0.95);
+    if (!data.length) {RSNotice(@"Không thể xuất ảnh.");return;}
+    NSString *name=[NSString stringWithFormat:@"ReelKit-%@.jpg",NSUUID.UUID.UUIDString];
+    NSURL *file=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    if (![data writeToURL:file atomically:YES]) {RSNotice(@"Không lưu được tệp tạm.");return;}
+    UIActivityViewController *sheet=[[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+    anchor(sheet,parent.view);
+    sheet.completionWithItemsHandler=^(UIActivityType type,BOOL completed,NSArray *items,NSError *err){
+        [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        if (err) RSNotice(@"Không lưu được ảnh.");
+    };
+    [parent presentViewController:sheet animated:YES completion:nil];
+}
 void RSDownloadCurrent(UIViewController *vc) {
     if (!vc.viewIfLoaded.window) return;
     RS579MediaRef *ref=objc_getAssociatedObject(vc,&playbackKey);
@@ -193,6 +230,11 @@ void RSDownloadCurrent(UIViewController *vc) {
     UIView *v=getObject(p,"videoView");
     if ([v isKindOfClass:UIView.class] && !visible(v,vc.view)) p=nil;
     if (!p) {int limit=1200; p=visiblePlayback(vc.view,vc.view,&limit);}
+    if (!p && [vc isKindOfClass:objc_getClass("FBSnacksViewerViewController")]) {
+        int limit=1200; CGFloat area=0;
+        UIImage *img=largestVisibleImage(vc.view,vc.view,&limit,&area);
+        if (img) { shareImage(vc,img); return; }
+    }
     choose(vc,p,nil);
 }
 
