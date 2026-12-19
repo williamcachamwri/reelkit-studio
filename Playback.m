@@ -392,6 +392,7 @@ void RSSleepReset(void) {
         sleepTimer=nil; deadline=nil;
         RSSet(@"timer",@0);
         pauseActiveSessions();
+        [NSNotificationCenter.defaultCenter postNotificationName:@"RSSleepFired" object:nil];
         RSNotice(@"Hẹn giờ dừng đã hết. Đã tạm dừng video.");
     }];
     sleepTimer.tolerance=1.0;
