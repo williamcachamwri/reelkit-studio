@@ -8,17 +8,97 @@ static UIColor *fbColor(CGFloat lr,CGFloat lg,CGFloat lb,CGFloat dr,CGFloat dg,C
         return [UIColor colorWithRed:lr green:lg blue:lb alpha:1];
     }];
 }
-static UIColor *fbSurface(void) {
+UIColor *RSFBSurface(void) {
     return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
         if (t.userInterfaceStyle==UIUserInterfaceStyleDark)
             return RSOn(@"oled")?UIColor.blackColor:[UIColor colorWithRed:.094 green:.098 blue:.102 alpha:1];
         return UIColor.whiteColor;
     }];
 }
-static UIColor *fbText(void) {return fbColor(.020,.020,.020,.894,.902,.922);}
-static UIColor *fbSubtext(void) {return fbColor(.396,.404,.420,.690,.702,.722);}
-static UIColor *fbDivider(void) {return fbColor(.894,.902,.922,.227,.231,.235);}
-static UIColor *fbBlue(void) {return fbColor(.094,.467,.949,.176,.533,1.0);}
+UIColor *RSFBText(void) {return fbColor(.020,.020,.020,.894,.902,.922);}
+UIColor *RSFBSubtext(void) {return fbColor(.396,.404,.420,.690,.702,.722);}
+UIColor *RSFBDivider(void) {return fbColor(.894,.902,.922,.227,.231,.235);}
+UIColor *RSFBBlue(void) {return fbColor(.094,.467,.949,.176,.533,1.0);}
+
+void RSApplyFBNavStyle(UIViewController *vc, id backTarget, SEL backAction) {
+    UINavigationBarAppearance *nav=[UINavigationBarAppearance new];
+    [nav configureWithOpaqueBackground];
+    nav.backgroundColor=RSFBSurface();
+    nav.shadowColor=UIColor.clearColor;
+    nav.titleTextAttributes=@{
+        NSForegroundColorAttributeName:RSFBText(),
+        NSFontAttributeName:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
+    };
+    UINavigationBar *bar=vc.navigationController.navigationBar;
+    if (bar) {
+        bar.standardAppearance=nav;
+        bar.scrollEdgeAppearance=nav;
+        bar.compactAppearance=nav;
+        bar.tintColor=RSFBText();
+        bar.translucent=NO;
+    }
+    vc.navigationItem.hidesBackButton=YES;
+    if (@available(iOS 14.0, *))
+        vc.navigationItem.backButtonDisplayMode=UINavigationItemBackButtonDisplayModeMinimal;
+    if (backTarget && backAction) {
+        UIImageSymbolConfiguration *backCfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIFontWeightMedium];
+        UIBarButtonItem *back=[[UIBarButtonItem alloc]
+            initWithImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:backCfg]
+            style:UIBarButtonItemStylePlain target:backTarget action:backAction];
+        back.tintColor=RSFBText();
+        back.accessibilityLabel=@"Quay lại";
+        vc.navigationItem.leftBarButtonItem=back;
+    }
+    vc.view.backgroundColor=RSFBSurface();
+}
+void RSApplyFBTableStyle(UITableView *tableView) {
+    tableView.backgroundColor=RSFBSurface();
+    tableView.separatorStyle=UITableViewCellSeparatorStyleNone;
+    tableView.rowHeight=UITableViewAutomaticDimension;
+    tableView.estimatedRowHeight=54;
+    tableView.sectionFooterHeight=0;
+    tableView.estimatedSectionFooterHeight=0;
+    tableView.cellLayoutMarginsFollowReadableWidth=NO;
+    if (@available(iOS 15.0, *)) tableView.sectionHeaderTopPadding=0;
+    tableView.tableHeaderView=[[UIView alloc] initWithFrame:CGRectMake(0,0,0,CGFLOAT_MIN)];
+    tableView.tableFooterView=[[UIView alloc] initWithFrame:CGRectMake(0,0,0,32)];
+}
+UIView *RSFBSectionHeader(NSString *titleText, NSString *subtitleText, BOOL firstSection) {
+    UIView *container=[UIView new];
+    container.backgroundColor=RSFBSurface();
+    UILabel *title=[UILabel new];
+    title.text=titleText;
+    title.font=[UIFont systemFontOfSize:18.5 weight:UIFontWeightBold];
+    title.textColor=RSFBText();
+    title.numberOfLines=0;
+    title.translatesAutoresizingMaskIntoConstraints=NO;
+    [container addSubview:title];
+    CGFloat topPad=firstSection?10:26;
+    if (subtitleText.length) {
+        UILabel *sub=[UILabel new];
+        sub.text=subtitleText;
+        sub.font=[UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+        sub.textColor=RSFBSubtext();
+        sub.numberOfLines=0;
+        sub.translatesAutoresizingMaskIntoConstraints=NO;
+        [container addSubview:sub];
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+            [title.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+            [title.topAnchor constraintEqualToAnchor:container.topAnchor constant:topPad],
+            [sub.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+            [sub.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+            [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4],
+            [sub.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-10]]];
+    } else {
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
+            [title.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
+            [title.topAnchor constraintEqualToAnchor:container.topAnchor constant:topPad],
+            [title.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-10]]];
+    }
+    return container;
+}
 
 static UIWindow *mainWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes)
@@ -45,38 +125,33 @@ void RSNotice(NSString *message) {
 @property(nonatomic,strong) UIImageView *iconView;
 @property(nonatomic,strong) UILabel *titleLabel;
 @property(nonatomic,strong) UILabel *valueLabel;
-@property(nonatomic,strong) UIImageView *chevron;
 @property(nonatomic,strong) UISwitch *toggle;
 @end
 @implementation RSNativeRowCell
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)rid {
     if ((self=[super initWithStyle:style reuseIdentifier:rid])) {
-        self.backgroundColor=fbSurface();
+        self.backgroundColor=RSFBSurface();
+        self.contentView.backgroundColor=RSFBSurface();
         UIView *sel=[UIView new];
-        sel.backgroundColor=[fbDivider() colorWithAlphaComponent:.45];
+        sel.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.45];
         self.selectedBackgroundView=sel;
         _iconView=[UIImageView new];
         _iconView.contentMode=UIViewContentModeScaleAspectFit;
-        _iconView.tintColor=fbText();
+        _iconView.tintColor=RSFBText();
         _iconView.translatesAutoresizingMaskIntoConstraints=NO;
         _titleLabel=[UILabel new];
-        _titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
-        _titleLabel.textColor=fbText();
+        _titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        _titleLabel.textColor=RSFBText();
         _titleLabel.numberOfLines=2;
         _titleLabel.translatesAutoresizingMaskIntoConstraints=NO;
         _valueLabel=[UILabel new];
         _valueLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-        _valueLabel.textColor=fbSubtext();
+        _valueLabel.textColor=RSFBSubtext();
         _valueLabel.translatesAutoresizingMaskIntoConstraints=NO;
-        UIImageSymbolConfiguration *chevCfg=[UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
-        _chevron=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:chevCfg]];
-        _chevron.tintColor=fbSubtext();
-        _chevron.contentMode=UIViewContentModeScaleAspectFit;
-        _chevron.translatesAutoresizingMaskIntoConstraints=NO;
         _toggle=[UISwitch new];
-        _toggle.onTintColor=fbBlue();
+        _toggle.onTintColor=RSFBBlue();
         _toggle.translatesAutoresizingMaskIntoConstraints=NO;
-        UIStackView *right=[[UIStackView alloc] initWithArrangedSubviews:@[_valueLabel,_chevron,_toggle]];
+        UIStackView *right=[[UIStackView alloc] initWithArrangedSubviews:@[_valueLabel,_toggle]];
         right.axis=UILayoutConstraintAxisHorizontal;
         right.alignment=UIStackViewAlignmentCenter;
         right.spacing=8;
@@ -92,15 +167,67 @@ void RSNotice(NSString *message) {
             [_iconView.widthAnchor constraintEqualToConstant:26],
             [_iconView.heightAnchor constraintEqualToConstant:26],
             [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:14],
-            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:14],
-            [_titleLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-14],
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:13],
+            [_titleLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-13],
             [right.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:12],
             [right.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
-            [right.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_chevron.widthAnchor constraintEqualToConstant:10],
-            [_chevron.heightAnchor constraintEqualToConstant:14]]];
+            [right.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]]];
     }
     return self;
+}
+@end
+
+@interface RSChoiceViewController : UITableViewController
+@property(nonatomic,copy) NSString *headerTitle;
+@property(nonatomic,copy) NSString *headerSubtitle;
+@property(nonatomic,copy) NSArray<NSNumber *> *values;
+@property(nonatomic,copy) NSArray<NSString *> *labels;
+@property(nonatomic,strong) NSNumber *selected;
+@property(nonatomic,copy) void (^onPick)(NSNumber *value);
+@end
+@implementation RSChoiceViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    RSApplyFBTableStyle(self.tableView);
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+    self.tableView.backgroundColor=RSFBSurface();
+}
+- (void)goBack {[self.navigationController popViewControllerAnimated:YES];}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)t {return 1;}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {return self.values.count;}
+- (UIView *)tableView:(UITableView *)t viewForHeaderInSection:(NSInteger)s {
+    return RSFBSectionHeader(self.headerTitle,self.headerSubtitle,YES);
+}
+- (CGFloat)tableView:(UITableView *)t heightForHeaderInSection:(NSInteger)s {return UITableViewAutomaticDimension;}
+- (CGFloat)tableView:(UITableView *)t estimatedHeightForHeaderInSection:(NSInteger)s {return 70;}
+- (CGFloat)tableView:(UITableView *)t heightForFooterInSection:(NSInteger)s {return CGFLOAT_MIN;}
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    RSNativeRowCell *cell=[t dequeueReusableCellWithIdentifier:@"RSChoice"] ?:
+        [[RSNativeRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RSChoice"];
+    cell.backgroundColor=RSFBSurface();
+    cell.contentView.backgroundColor=RSFBSurface();
+    NSNumber *val=self.values[ip.row];
+    BOOL active=fabs(val.doubleValue-self.selected.doubleValue)<0.001;
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+    cell.iconView.image=[UIImage systemImageNamed:active?@"checkmark.circle.fill":@"circle" withConfiguration:cfg];
+    cell.iconView.tintColor=active?RSFBBlue():RSFBSubtext();
+    cell.titleLabel.text=self.labels[ip.row];
+    cell.titleLabel.textColor=RSFBText();
+    cell.titleLabel.font=[UIFont systemFontOfSize:16 weight:active?UIFontWeightSemibold:UIFontWeightMedium];
+    cell.valueLabel.hidden=YES;
+    cell.toggle.hidden=YES;
+    return cell;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [t deselectRowAtIndexPath:ip animated:YES];
+    self.selected=self.values[ip.row];
+    if (self.onPick) self.onPick(self.selected);
+    [t reloadData];
+    [self.navigationController popViewControllerAnimated:YES];
 }
 @end
 
@@ -111,28 +238,9 @@ void RSNotice(NSString *message) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title=@"Cài đặt ReelKit";
-    self.tableView.backgroundColor=fbSurface();
-    self.tableView.separatorStyle=UITableViewCellSeparatorStyleNone;
-    self.tableView.rowHeight=UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight=54;
-    if (@available(iOS 15.0, *)) self.tableView.sectionHeaderTopPadding=0;
-    self.tableView.tableFooterView=[[UIView alloc] initWithFrame:CGRectMake(0,0,0,32)];
-    UINavigationBarAppearance *nav=[UINavigationBarAppearance new];
-    [nav configureWithOpaqueBackground];
-    nav.backgroundColor=fbSurface();
-    nav.shadowColor=UIColor.clearColor;
-    nav.titleTextAttributes=@{
-        NSForegroundColorAttributeName:fbText(),
-        NSFontAttributeName:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
-    };
-    self.navigationController.navigationBar.standardAppearance=nav;
-    self.navigationController.navigationBar.scrollEdgeAppearance=nav;
-    self.navigationController.navigationBar.tintColor=fbText();
-    UIImageSymbolConfiguration *backCfg=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium];
-    UIBarButtonItem *back=[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:backCfg]
-        style:UIBarButtonItemStylePlain target:self action:@selector(done)];
-    back.accessibilityLabel=@"Đóng";
-    self.navigationItem.leftBarButtonItem=back;
+    RSApplyFBTableStyle(self.tableView);
+    RSApplyFBNavStyle(self,self,@selector(done));
+    self.navigationItem.leftBarButtonItem.accessibilityLabel=@"Đóng";
     // Each section: @[title, subtitle, rows]
     // Each row: @[key, title, outlinedSymbol]
     self.sections=@[
@@ -175,9 +283,17 @@ void RSNotice(NSString *message) {
             @[@"links",@"Bỏ mã theo dõi khi sao chép",@"link"]]]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(changed:) name:RSChanged object:nil];
 }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    RSApplyFBNavStyle(self,self,@selector(done));
+    self.navigationItem.leftBarButtonItem.accessibilityLabel=@"Đóng";
+    self.tableView.backgroundColor=RSFBSurface();
+}
 - (void)changed:(NSNotification *)n {
     dispatch_async(dispatch_get_main_queue(),^{
-        self.tableView.backgroundColor=fbSurface();
+        RSApplyFBNavStyle(self,self,@selector(done));
+        self.navigationItem.leftBarButtonItem.accessibilityLabel=@"Đóng";
+        self.tableView.backgroundColor=RSFBSurface();
         [self.tableView reloadData];
     });
 }
@@ -186,46 +302,16 @@ void RSNotice(NSString *message) {
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {return [self.sections[s][2] count];}
 - (UIView *)tableView:(UITableView *)t viewForHeaderInSection:(NSInteger)s {
     NSArray *sec=self.sections[s];
-    UIView *container=[UIView new];
-    container.backgroundColor=fbSurface();
-    UIView *divider=[UIView new];
-    divider.backgroundColor=fbDivider();
-    divider.hidden=(s==0);
-    divider.translatesAutoresizingMaskIntoConstraints=NO;
-    UILabel *title=[UILabel new];
-    title.text=sec[0];
-    title.font=[UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    title.textColor=fbText();
-    title.translatesAutoresizingMaskIntoConstraints=NO;
-    UILabel *sub=[UILabel new];
-    sub.text=sec[1];
-    sub.font=[UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
-    sub.textColor=fbSubtext();
-    sub.numberOfLines=0;
-    sub.translatesAutoresizingMaskIntoConstraints=NO;
-    [container addSubview:divider];
-    [container addSubview:title];
-    [container addSubview:sub];
-    CGFloat topPad=(s==0)?14:22;
-    [NSLayoutConstraint activateConstraints:@[
-        [divider.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
-        [divider.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [divider.topAnchor constraintEqualToAnchor:container.topAnchor constant:6],
-        [divider.heightAnchor constraintEqualToConstant:0.7],
-        [title.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
-        [title.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [title.topAnchor constraintEqualToAnchor:container.topAnchor constant:topPad],
-        [sub.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:16],
-        [sub.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-16],
-        [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4],
-        [sub.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8]]];
-    return container;
+    return RSFBSectionHeader(sec[0],sec[1],s==0);
 }
 - (CGFloat)tableView:(UITableView *)t heightForHeaderInSection:(NSInteger)s {
     return UITableViewAutomaticDimension;
 }
 - (CGFloat)tableView:(UITableView *)t estimatedHeightForHeaderInSection:(NSInteger)s {
-    return 76;
+    return 72;
+}
+- (CGFloat)tableView:(UITableView *)t heightForFooterInSection:(NSInteger)s {
+    return CGFLOAT_MIN;
 }
 - (void)toggle:(UISwitch *)sender {
     NSString *key=sender.accessibilityIdentifier;
@@ -240,17 +326,17 @@ void RSNotice(NSString *message) {
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)path {
     RSNativeRowCell *cell=[t dequeueReusableCellWithIdentifier:@"RSNative"] ?:
         [[RSNativeRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RSNative"];
-    cell.backgroundColor=fbSurface();
+    cell.backgroundColor=RSFBSurface();
+    cell.contentView.backgroundColor=RSFBSurface();
     NSArray *row=self.sections[path.section][2][path.row];
     NSString *key=row[0],*title=row[1],*symbol=row[2];
     UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
     cell.iconView.image=[UIImage systemImageNamed:symbol withConfiguration:cfg];
-    cell.iconView.tintColor=fbText();
+    cell.iconView.tintColor=RSFBText();
     cell.titleLabel.text=title;
-    cell.titleLabel.textColor=fbText();
+    cell.titleLabel.textColor=RSFBText();
     BOOL isNav=[@[@"speed",@"timer",@"order",@"history",@"open",@"resetTile"] containsObject:key];
     cell.toggle.hidden=isNav;
-    cell.chevron.hidden=!isNav;
     cell.valueLabel.hidden=YES;
     if (isNav) {
         cell.selectionStyle=UITableViewCellSelectionStyleDefault;
@@ -295,29 +381,45 @@ void RSNotice(NSString *message) {
     }
     BOOL speed=[key isEqual:@"speed"];
     if (!speed && ![key isEqual:@"timer"]) return;
-    NSArray *values=speed?@[@0.5,@0.75,@1,@1.25,@1.5,@1.75,@2,@2.5,@3]:@[@0,@5,@10,@15,@20,@30,@45,@60,@90,@120];
-    UIAlertController *sheet=[UIAlertController alertControllerWithTitle:row[1] message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *values=speed?@[@0.5,@0.75,@1,@1.25,@1.5,@1.75,@2,@2.5,@3]:@[@0,@5,@10,@15,@20,@30,@45,@60,@90,@120];
+    NSMutableArray<NSString *> *labels=[NSMutableArray arrayWithCapacity:values.count];
     for (NSNumber *value in values) {
-        NSString *title=speed?[NSString stringWithFormat:@"%@×",value]:(value.intValue?[NSString stringWithFormat:@"%@ phút",value]:@"Tắt");
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-            RSSet(key,value);if (!speed) RSSleepReset();
-        }]];
+        [labels addObject:speed?[NSString stringWithFormat:@"%@×",value]:(value.intValue?[NSString stringWithFormat:@"%@ phút",value]:@"Tắt")];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView=t;sheet.popoverPresentationController.sourceRect=[t rectForRowAtIndexPath:p];
-    [self presentViewController:sheet animated:YES completion:nil];
+    RSChoiceViewController *picker=[[RSChoiceViewController alloc] initWithStyle:UITableViewStyleGrouped];
+    picker.title=row[1];
+    picker.headerTitle=row[1];
+    picker.headerSubtitle=speed?@"Áp dụng ngay khi đang xem Reels và video trên Facebook.":@"Tự động tạm dừng cả Reels và cửa sổ nhỏ khi hết giờ.";
+    picker.values=values;
+    picker.labels=labels;
+    picker.selected=@(RSNumber(key));
+    picker.onPick=^(NSNumber *value){
+        RSSet(key,value);
+        if (!speed) RSSleepReset();
+    };
+    [self.navigationController pushViewController:picker animated:YES];
 }
 @end
+@interface RSFBNavController : UINavigationController <UIGestureRecognizerDelegate>
+@end
+@implementation RSFBNavController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.interactivePopGestureRecognizer.delegate=self;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    return self.viewControllers.count>1;
+}
+@end
+
 void RSPresent(UIViewController *vc) {
     if (!vc) vc=mainWindow().rootViewController;
     while (vc.presentedViewController) vc=vc.presentedViewController;
     if (!vc.viewIfLoaded.window || vc.isBeingDismissed || [vc isKindOfClass:UIAlertController.class] ||
         ([vc isKindOfClass:UINavigationController.class] && [((UINavigationController *)vc).viewControllers.firstObject isKindOfClass:RSSettings.class])) return;
-    RSSettings *page=[[RSSettings alloc] initWithStyle:UITableViewStylePlain];
-    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:page];
-    nav.modalPresentationStyle=UIModalPresentationPageSheet;
-    nav.sheetPresentationController.prefersGrabberVisible=YES;
-    nav.sheetPresentationController.detents=@[UISheetPresentationControllerDetent.largeDetent];
+    RSSettings *page=[[RSSettings alloc] initWithStyle:UITableViewStyleGrouped];
+    RSFBNavController *nav=[[RSFBNavController alloc] initWithRootViewController:page];
+    nav.modalPresentationStyle=UIModalPresentationFullScreen;
     [vc presentViewController:nav animated:YES completion:nil];
 }
 @interface RSTabGesture:NSObject
