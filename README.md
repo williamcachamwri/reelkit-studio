@@ -10,6 +10,7 @@ Dynamic library (`ReelKit.dylib`) targeting Facebook for iOS `579.0.0` (`CFBundl
 - Downloads: save Reels, feed videos (two-finger long-press), and Stories via `UIActivityViewController`, with an optional quick-HD mode that skips the quality picker.
 - Feed and tabs: ad filtering (Reels, Feed, Watch, Stories), PYMK / suggested groups / suggested posts filtering, anti-auto-refresh on News Feed and Reels (keeping manual pull-to-refresh), and tab bar hiding/reordering across all three tab bar classes.
 - Appearance and links: OLED black dark-mode surface overrides, HDR disable (SDR), Reels clear mode, and clipboard tracking-parameter stripping on outbound Facebook share URLs (`fbclid`, `mibextid`, `utm_*`, etc.). The clipboard is never read.
+- Quicksnap: lazy-loaded `FBCameraFramework` hooks that disable `MSGQuicksnapScreenCaptureProtection` (gating flags, `isProtectionActive`, and `secureTextField.secureTextEntry`) and add a `PHPickerViewController` library picker to `MSGQuicksnapCreationViewControllerSwift` with an interactive `1:1` square crop preview masked by Facebook's own squoval/squircle path.
 - Settings: native-style Facebook Settings sheet opened from the gear button in Reels, the PiP button menu, or a two-finger long-press on the tab bar.
 
 ## Repository layout
@@ -29,9 +30,9 @@ bash scripts/build.sh
 bash scripts/test.sh
 ```
 
-`scripts/build.sh` compiles `src/Core.m` under MRC and the remaining 11 modules under ARC with `-target arm64-apple-ios15.1 -Wall -Werror -Os`, links against Apple system frameworks with install name `@rpath/ReelKit.dylib`, ad-hoc signs `build/ReelKit.dylib`, and checks `codesign --verify --strict`.
+`scripts/build.sh` compiles `src/Core.m` under MRC and the remaining 12 modules under ARC with `-target arm64-apple-ios15.1 -Wall -Werror -Os`, links against Apple system frameworks (including `PhotosUI` and `CoreVideo`) with install name `@rpath/ReelKit.dylib`, ad-hoc signs `build/ReelKit.dylib`, and checks `codesign --verify --strict`.
 
-`scripts/test.sh` runs the host unit tests (`AppearanceTests.c`, `PlaybackTests.c`, `MiniTests.c`, `DownloadTests.m`, and `StudioTests.m`).
+`scripts/test.sh` runs the host unit tests (`AppearanceTests.c`, `PlaybackTests.c`, `MiniTests.c`, `QuicksnapTests.c`, `DownloadTests.m`, and `StudioTests.m`).
 
 ## Packaging
 
