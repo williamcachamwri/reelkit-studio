@@ -10,7 +10,7 @@ void RKMiniAppear(UIViewController *vc);
 void RKMiniWillDisappear(UIViewController *vc);
 void RKMiniDisappear(UIViewController *vc);
 static NSString *const preferences=@"ReelKit579.filters";
-static char buttonKey,dlButtonKey,cfgButtonKey;
+static char buttonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
 static IMP appear,willDisappearIMP,disappear;
 static BOOL yesValue(id obj, SEL cmd) { return YES; }
 static BOOL noValue(id obj, SEL cmd) { return NO; }
@@ -216,7 +216,10 @@ BOOL RKFallbackPiPIsActive(void) {
     UIAction *settings=[UIAction actionWithTitle:@"Cài đặt ReelKit…" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(UIAction *action){
         RSPresent(weakSelf.window.rootViewController);
     }];
-    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
+    UIAction *split=[UIAction actionWithTitle:@"Chia đôi Home & Reels" image:[UIImage systemImageNamed:@"rectangle.split.1x2"] identifier:nil handler:^(UIAction *action){
+        RSPresentSplit();
+    }];
+    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,split,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
 }
 - (void)startFallbackPiP:(UIWindow *)window {
     NSString *clip=nil; NSArray<NSURL *> *urls=nil; double pos=0; id fb=nil; UIWindow *w=nil;
@@ -283,6 +286,7 @@ BOOL RKFallbackPiPIsActive(void) {
 @interface RS579OverlayActions:NSObject
 + (void)openSettings:(UIButton *)sender;
 + (void)downloadReel:(UIButton *)sender;
++ (void)openSplit:(UIButton *)sender;
 @end
 @implementation RS579OverlayActions
 + (UIViewController *)ownerOf:(UIView *)view {
@@ -299,6 +303,9 @@ BOOL RKFallbackPiPIsActive(void) {
 + (void)downloadReel:(UIButton *)sender {
     UIViewController *vc=[self ownerOf:sender];
     if (vc) RSDownloadCurrent(vc);
+}
++ (void)openSplit:(UIButton *)sender {
+    RSPresentSplit();
 }
 @end
 static UIButton *overlayButton(NSString *symbol,NSString *label,SEL action) {
@@ -360,6 +367,14 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
         [cfg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
         [cfg.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:10]]];
     objc_setAssociatedObject(vc,&cfgButtonKey,cfg,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (RSOn(@"splitButton") && !RSSplitIsActive()) {
+        UIButton *sp=overlayButton(@"rectangle.split.1x2",@"Chia đôi Home và Reels",@selector(openSplit:));
+        [view addSubview:sp];
+        [NSLayoutConstraint activateConstraints:@[
+            [sp.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+            [sp.topAnchor constraintEqualToAnchor:cfg.bottomAnchor constant:10]]];
+        objc_setAssociatedObject(vc,&splitButtonKey,sp,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerSaveBeforeHide(vc);
@@ -373,9 +388,11 @@ static void didDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     [objc_getAssociatedObject(vc,&buttonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&dlButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&cfgButtonKey) removeFromSuperview];
+    [objc_getAssociatedObject(vc,&splitButtonKey) removeFromSuperview];
     objc_setAssociatedObject(vc,&buttonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&dlButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&cfgButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(vc,&splitButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void(*)(id,SEL,BOOL))disappear)(vc,cmd,animated);
 }
 __attribute__((constructor)) static void installReelKit(void) {
@@ -409,6 +426,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RSInstallLinks();
         RSInstallSettings();
         RSInstallQuicksnap();
+        RSInstallSplit();
         RKReplace(player,"viewDidAppear:","v20@0:8B16",(IMP)didAppear,&appear);
         RKReplace(player,"viewWillDisappear:","v20@0:8B16",(IMP)willDisappear,&willDisappearIMP);
         RKReplace(player,"viewDidDisappear:","v20@0:8B16",(IMP)didDisappear,&disappear);
