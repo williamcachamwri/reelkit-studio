@@ -104,6 +104,8 @@ static NSArray<NSURL *> *sources(id playback,id item) {
 @property(nonatomic,weak) UIView *bar;
 @property(nonatomic,weak) UIViewController *owner;
 @property(nonatomic,weak) UIViewController *pushedOwner;
+@property(nonatomic,weak) UIViewController *historyPoppingOwner;
+@property(nonatomic,weak) UIViewController *historyUnderlyingVC;
 @property(nonatomic,weak) id playback;
 @property(nonatomic,strong) id origin;
 @property(nonatomic,copy) NSString *clip,*resumeID;
@@ -113,10 +115,10 @@ static NSArray<NSURL *> *sources(id playback,id item) {
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,strong) NSTimer *controlsTimer;
 @property(nonatomic) NSUInteger index,generation;
-@property(nonatomic) double seen,position,resumeTime,resumeAt,started,refreshUntil,leftAt,pinMiniUntil;
+@property(nonatomic) double seen,position,resumeTime,resumeAt,started,refreshUntil,leftAt,historyGuardUntil;
 @property(nonatomic,copy) NSString *historyLaunchClip;
 @property(nonatomic) double historyLaunchExpires;
-@property(nonatomic) BOOL playing,muted,pausedByUser,controlsVisible,manual,restoring,visible,away,waiting,startedMini,poppedBack;
+@property(nonatomic) BOOL playing,muted,pausedByUser,controlsVisible,manual,restoring,visible,away,waiting,startedMini,poppedBack,historyPinned;
 @property(nonatomic) CGFloat customWidth;
 @property(nonatomic) CGPoint customCenter;
 @property(nonatomic) BOOL hasCustomLayout;
@@ -125,6 +127,28 @@ static NSArray<NSURL *> *sources(id playback,id item) {
 - (void)finishReturn;
 @end
 
+static void clearHistoryPin(RKMiniSession *s) {
+    s.historyPinned=NO;
+    s.historyPoppingOwner=nil;
+    s.historyUnderlyingVC=nil;
+    s.historyGuardUntil=0;
+}
+void RKMiniAppear(UIViewController *vc);
+static BOOL isHistoryOwned(UIViewController *vc, RKMiniSession *s) {
+    if (!vc || !s) return NO;
+    return objc_getAssociatedObject(vc,&historyOwnedKey)!=nil ||
+           (s.historyLaunchClip.length && now()<=s.historyLaunchExpires && [s.historyLaunchClip isEqual:s.clip]);
+}
+static void pauseUnderlyingVideo(UIViewController *vc) {
+    if (!vc) return;
+    id p=field(vc,"videoPlaybackController");
+    if (!p) {
+        @try { p=[vc valueForKey:@"_videoPlaybackController"]; }
+        @catch (NSException *exc) { p=nil; }
+    }
+    if (p && RKMatch(p,"pauseFromCallsite:","v24@0:8@16"))
+        ((void(*)(id,SEL,id))objc_msgSend)(p,sel_registerName("pauseFromCallsite:"),@"ReelKitHistoryMini");
+}
 static RKMiniSession *session(UIWindow *window,BOOL create) {
     if (!window) return nil;
     RKMiniSession *s=objc_getAssociatedObject(window,&sessionKey);
@@ -204,9 +228,16 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     self.waiting=NO;self.startedMini=NO;self.pausedByUser=NO;self.controlsVisible=NO;
 }
 - (void)close {
-    self.pinMiniUntil=0;
+    UIViewController *under=self.historyUnderlyingVC;
+    BOOL wasPinned=self.historyPinned;
+    clearHistoryPin(self);
     self.historyLaunchClip=nil;
+    self.away=NO;
     [self clear]; self.urls=nil;self.playing=NO;self.resumeID=nil;
+    if (wasPinned && under && self.owner!=under) {
+        self.owner=nil;
+        if (under.viewIfLoaded.window) RKMiniAppear(under);
+    }
 }
 - (void)scheduleHideControls {
     [self.controlsTimer invalidate];
@@ -455,6 +486,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     [v addGestureRecognizer:pan];
     UIPinchGestureRecognizer *pinch=[[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
     [v addGestureRecognizer:pinch];
+    if (self.historyPinned && self.historyUnderlyingVC) pauseUnderlyingVideo(self.historyUnderlyingVC);
     [self updateIcon]; [self updatePlayIcon]; self.index=0;
     __weak typeof(self) weak=self;
     self.timer=[NSTimer scheduledTimerWithTimeInterval:.24 repeats:YES block:^(NSTimer *t){[weak tick];}];
@@ -507,9 +539,11 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     // 3. Fallback (Saved Reels Back, History Reels Back, or unhookable tab bar): reopen via deep link.
     if (self.clip.length) {
         NSString *clip=self.clip;
+        BOOL wasHistory=self.historyPinned;
         self.resumeID=clip;
-        self.pinMiniUntil=0;
-        self.historyLaunchClip=nil;
+        clearHistoryPin(self);
+        self.historyLaunchClip=wasHistory?clip:nil;
+        self.historyLaunchExpires=wasHistory?(now()+20.0):0;
         self.resumeTime=self.startedMini?RKTime(CMTimeGetSeconds(self.player.currentTime),self.position):self.position;
         self.resumeAt=now();
         UIApplication *app=UIApplication.sharedApplication;
@@ -588,6 +622,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     self.away=NO;
     self.poppedBack=NO;
     self.pushedOwner=nil;
+    clearHistoryPin(self);
     if (!reload && self.clip && self.tile) {
         self.resumeID=self.clip;self.resumeAt=now();
         self.resumeTime=self.startedMini?RKTime(CMTimeGetSeconds(self.player.currentTime),self.position):self.position;
@@ -636,14 +671,67 @@ void RKMarkHistoryLaunch(NSString *videoID) {
     s.historyLaunchClip=videoID;
     s.historyLaunchExpires=now()+20.0;
 }
+BOOL RKIsHistoryMiniPinnedFor(UIViewController *vc) {
+    if (!vc) return NO;
+    UIWindow *w=vc.viewIfLoaded.window ?: activeKeyWindow();
+    RKMiniSession *s=session(w,NO) ?: lastSession;
+    if (!s || s.owner==vc) return NO;
+    return (s.historyPinned && (s.away || s.tile)) ||
+           (s.historyPoppingOwner && s.historyPoppingOwner!=vc && s.historyGuardUntil>now());
+}
+static RKMiniSession *ownerSession(UIViewController *vc);
+void RKMiniWillDisappear(UIViewController *vc) {
+    RKMiniSession *s=ownerSession(vc);
+    if (!s || vc.presentedViewController || !RSOn(@"mini") || hasPiP()) return;
+    if (!isHistoryOwned(vc,s)) return;
+    if (!vc.isMovingFromParentViewController && !vc.isBeingDismissed) return;
+    id p=s.playback;
+    if (p) {
+        id item=field(p,"currentVideoPlaybackItem");
+        NSString *liveID=videoID(field(item,"videoID"));
+        if (!liveID || [s.clip isEqual:liveID]) {
+            if (RKMatch(p,"currentVideoTime","d16@0:8"))
+                s.position=RKTime(((double(*)(id,SEL))objc_msgSend)(p,sel_registerName("currentVideoTime")),s.position);
+            if (item) {
+                NSArray<NSURL *> *fresh=sources(p,item);
+                if (fresh.count) s.urls=fresh;
+            }
+            s.muted=boolean(p,"mute");
+        }
+    }
+    if (!s.clip.length || !s.urls.count) return;
+    s.historyPoppingOwner=vc;
+    s.historyGuardUntil=now()+2.0;
+    s.seen=now();
+    s.playing=YES;
+    id<UIViewControllerTransitionCoordinator> coord=vc.transitionCoordinator;
+    if (coord) {
+        __weak typeof(s) weakS=s;
+        __weak UIViewController *weakVC=vc;
+        [coord notifyWhenInteractionChangesUsingBlock:^(id<UIViewControllerTransitionCoordinatorContext> ctx){
+            if (ctx.isCancelled && weakS && weakS.historyPoppingOwner==weakVC) {
+                weakS.historyPoppingOwner=nil;
+                weakS.historyGuardUntil=0;
+            }
+        }];
+    }
+}
 void RKMiniAppear(UIViewController *vc) {
     UIWindow *w=vc.viewIfLoaded.window ?: activeKeyWindow();
     RKMiniSession *s=session(w,YES);
     if (!s) return;
     lastSession=s;
-    // Backing out of a History Reel can briefly expose the underlying Reels tab.
-    // Keep the pinned History Mini Player alive instead of letting that tab swallow it.
-    if (s.pinMiniUntil>now() && s.owner!=vc && (s.away || s.tile)) {
+    // Cancelled interactive pop back to the History Reel itself.
+    if (s.historyPoppingOwner==vc) {
+        s.historyPoppingOwner=nil;
+        s.historyGuardUntil=0;
+    }
+    // Backing out of a History Reel exposes the underlying Reels tab or News Feed.
+    // Keep the pinned History Mini Player alive and silence the underlying player.
+    if (s.owner!=vc && ((s.historyPinned && (s.away || s.tile)) ||
+                        (s.historyPoppingOwner && s.historyGuardUntil>now()))) {
+        s.historyUnderlyingVC=vc;
+        pauseUnderlyingVideo(vc);
         if (s.tile) [w bringSubviewToFront:s.tile];
         return;
     }
@@ -693,12 +781,13 @@ void RKMiniDisappear(UIViewController *vc) {
             s.muted=boolean(p,"mute");
         }
     }
-    if (!s.clip.length || !s.urls.count || (!s.playing && now()-s.seen>=45)) return;
-    BOOL fromHistory=objc_getAssociatedObject(vc,&historyOwnedKey)!=nil ||
-                     (s.historyLaunchClip.length && now()<=s.historyLaunchExpires && [s.historyLaunchClip isEqual:s.clip]);
+    BOOL fromHistory=isHistoryOwned(vc,s) || s.historyPoppingOwner==vc;
+    if (!s.clip.length || !s.urls.count || (!fromHistory && !s.playing && now()-s.seen>=45)) return;
     objc_setAssociatedObject(vc,&historyOwnedKey,nil,OBJC_ASSOCIATION_ASSIGN);
     if (fromHistory) {
-        s.pinMiniUntil=now()+3.0;
+        s.historyPinned=YES;
+        s.historyPoppingOwner=nil;
+        s.historyGuardUntil=0;
         s.historyLaunchClip=nil;
     }
     BOOL pushedOver=!fromHistory && vc.navigationController &&
@@ -713,7 +802,7 @@ void RKMiniDisappear(UIViewController *vc) {
     NSUInteger token=++s.generation;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         UIWindow *active=s.window ?: activeKeyWindow();
-        if (token==s.generation && s.away && (!s.visible || s.pinMiniUntil>now()) && !hasPiP() &&
+        if (token==s.generation && s.away && (!s.visible || s.historyPinned) && !hasPiP() &&
             active.windowScene.activationState==UISceneActivationStateForegroundActive) {
             [s show];
         }
@@ -722,7 +811,17 @@ void RKMiniDisappear(UIViewController *vc) {
 static void progress(UIViewController *vc,SEL cmd,id vid,double percent,double time,id context,id p,id manager) {
     ((void(*)(id,SEL,id,double,double,id,id,id))oldProgress)(vc,cmd,vid,percent,time,context,p,manager);
     if (![NSThread isMainThread]) return;
+    if (RKIsHistoryMiniPinnedFor(vc)) {
+        pauseUnderlyingVideo(vc);
+        return;
+    }
     RKMiniSession *s=ownerSession(vc);
+    if (!s) {
+        RKMiniSession *live=session(vc.viewIfLoaded.window ?: activeKeyWindow(),NO) ?: lastSession;
+        NSString *key=videoID(field(field(p,"currentVideoPlaybackItem"),"videoID")) ?: videoID(vid);
+        if (live && live.historyLaunchClip.length && now()<=live.historyLaunchExpires && [live.historyLaunchClip isEqual:key])
+            objc_setAssociatedObject(vc,&historyOwnedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (s.visible && !s.away) {
         if (s.playback!=p || now()-s.seen>.35 || s.resumeID || ![s.clip isEqual:videoID(vid)])
             [s record:p identifier:vid];
@@ -734,7 +833,17 @@ static void progress(UIViewController *vc,SEL cmd,id vid,double percent,double t
 static void started(UIViewController *vc,SEL cmd,id video,NSInteger position,id analytics,id p) {
     ((void(*)(id,SEL,id,NSInteger,id,id))oldStart)(vc,cmd,video,position,analytics,p);
     if (![NSThread isMainThread]) return;
+    if (RKIsHistoryMiniPinnedFor(vc)) {
+        pauseUnderlyingVideo(vc);
+        return;
+    }
     RKMiniSession *s=ownerSession(vc);
+    if (p && !s) {
+        RKMiniSession *live=session(vc.viewIfLoaded.window ?: activeKeyWindow(),NO) ?: lastSession;
+        NSString *key=videoID(field(field(p,"currentVideoPlaybackItem"),"videoID"));
+        if (live && live.historyLaunchClip.length && now()<=live.historyLaunchExpires && [live.historyLaunchClip isEqual:key])
+            objc_setAssociatedObject(vc,&historyOwnedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (p && (!s.visible || s.away)) {
         NSHashTable *pending=[NSHashTable weakObjectsHashTable];
         [pending addObject:p];
@@ -768,6 +877,10 @@ static void floatingTap(UIView *bar,SEL cmd,id gesture) {
 static void selected(UIView *bar,SEL cmd,id item,BOOL internal) {
     IMP orig=lookupIMP(oldSelectMap,bar);
     RKMiniSession *s=session(bar.window ?: activeKeyWindow(),NO);
+    if (s && s.historyPinned) {
+        if (orig) ((void(*)(id,SEL,id,BOOL))orig)(bar,cmd,item,internal);
+        return;
+    }
     id before=field(bar,"selectedItem");
     if (s && s.visible && !s.away && !s.origin && before) {s.bar=bar;s.origin=before;}
     BOOL known=s && s.origin && before && item && (s.bar==bar || !s.bar.window);
