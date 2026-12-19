@@ -255,14 +255,15 @@ void RSNotice(NSString *message) {
             @[@"open",@"Mở lại Reel gần nhất",@"play.circle"],
             @[@"history",@"Lịch sử Reels đã xem",@"clock.arrow.circlepath"]]],
         @[@"Cửa sổ nhỏ",
-          @"Kéo để di chuyển, chụm 2 ngón đổi cỡ. Nhấn 1 lần hiện nút tua/tạm dừng, nhấn đúp quay lại Reel.",@[
+          @"Tự mở PiP khi thoát app, kéo đổi vị trí, chụm 2 ngón đổi cỡ. Nhấn 1 lần hiện nút tua/tạm dừng, nhấn đúp quay lại Reel.",@[
+            @[@"autoPiP",@"Tự mở PiP khi thoát app",@"pip.swap"],
             @[@"mini",@"Thu nhỏ khi đổi tab hoặc quay lại",@"pip.enter"],
             @[@"resetTile",@"Đặt lại vị trí và kích thước",@"arrow.counterclockwise"]]],
         @[@"Reels và tải xuống",
           @"Công cụ kiểm soát chất lượng tải, giao diện xem và chống làm mới tự động.",@[
             @[@"downloads",@"Hiện nút tải video và Tin",@"arrow.down.circle"],
             @[@"quickHD",@"Tải nhanh mặc định HD",@"bolt"],
-            @[@"cleanReels",@"Ẩn caption và nút tương tác",@"eye.slash"],
+            @[@"cleanReels",@"Chế độ lược giản (ẩn caption & nút)",@"eye.slash"],
             @[@"sdr",@"Tắt HDR khi phát video",@"sun.max"],
             @[@"keepReels",@"Chống tự làm mới Reels",@"pause.rectangle"],
             @[@"split",@"Chia đôi Home và Reels",@"rectangle.split.1x2"],
