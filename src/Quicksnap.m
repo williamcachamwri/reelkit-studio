@@ -23,14 +23,15 @@ static double pendingConsumedUntil;
 static uint64_t pendingGeneration;
 
 static NSHashTable<UIViewController *> *activeQSViewers;
+static NSHashTable<UIView *> *activeQSProtectedViews;
 static NSMapTable<Class, NSValue *> *viewerAppearMap, *viewerDisappearMap;
 
 static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout;
-static IMP oldProtectedInitFull;
+static IMP oldProtectedInitFull, oldBlockShotCreate;
 static IMP oldEduInitMedia, oldEduInitFrame;
 static IMP oldNCPost, oldNCPostNote;
 static IMP oldCreationAppear, oldCreationLayout;
-static IMP oldOpticTakePhoto, oldWrapperTakePhoto;
+static IMP oldOpticTakePhoto, oldWrapperTakePhoto, oldNativeCapturePhoto;
 static IMP oldOpticNextFrame, oldWrapperNextFrame;
 static IMP oldPhotoResultImage, oldSampleBufferImage;
 static IMP oldNativeCaptureDelegate, oldOpticCaptureDelegate;
@@ -42,9 +43,15 @@ static BOOL dyldRegistered;
 static double clockNow(void) { return NSProcessInfo.processInfo.systemUptime; }
 
 static BOOL hasActiveQSViewer(void) {
-    if (!activeQSViewers) return NO;
-    for (UIViewController *vc in activeQSViewers.allObjects) {
-        if (vc.viewIfLoaded.window != nil) return YES;
+    if (activeQSViewers) {
+        for (UIViewController *vc in activeQSViewers.allObjects) {
+            if (vc.viewIfLoaded.window != nil) return YES;
+        }
+    }
+    if (activeQSProtectedViews) {
+        for (UIView *v in activeQSProtectedViews.allObjects) {
+            if (v.window != nil) return YES;
+        }
     }
     return NO;
 }
@@ -286,10 +293,22 @@ typedef __attribute__((ns_returns_retained)) id (*QSInitFrameFn)(__attribute__((
 static __attribute__((ns_returns_retained)) id qsProtectedInitFull(
     __attribute__((ns_consumed)) id self, SEL cmd, id mailbox, BOOL includeEdu, id mediaManager) {
     if (RSOn(@"qsAllowScreenshot")) includeEdu = NO;
-    return ((QSInit3Fn)oldProtectedInitFull)(self, cmd, mailbox, includeEdu, mediaManager);
+    id out = ((QSInit3Fn)oldProtectedInitFull)(self, cmd, mailbox, includeEdu, mediaManager);
+    if (activeQSProtectedViews && [out isKindOfClass:UIView.class])
+        [activeQSProtectedViews addObject:(UIView *)out];
+    return out;
+}
+static id qsBlockShotCreate(id cls, SEL cmd, id mailbox) {
+    if (RSOn(@"qsAllowScreenshot")) {
+        UIView *plain = [UIView new];
+        plain.userInteractionEnabled = NO;
+        return plain;
+    }
+    return oldBlockShotCreate ? ((id(*)(id, SEL, id))oldBlockShotCreate)(cls, cmd, mailbox) : nil;
 }
 static void qsProtectedLayout(UIView *self, SEL cmd) {
     if (oldProtectedLayout) ((void(*)(id, SEL))oldProtectedLayout)(self, cmd);
+    if (activeQSProtectedViews && self) [activeQSProtectedViews addObject:self];
     unblockProtectedView(self);
 }
 
@@ -365,6 +384,10 @@ static void qsViewerDisappear(UIViewController *vc, SEL cmd, BOOL animated) {
 - (CMTime)timestamp {
     return _realPhoto ? _realPhoto.timestamp : kCMTimeZero;
 }
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == AVCapturePhoto.class) return YES;
+    return [super isKindOfClass:aClass];
+}
 - (id)forwardingTargetForSelector:(SEL)aSelector {
     return _realPhoto;
 }
@@ -398,6 +421,17 @@ static void qsOpticCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output,
     if (oldOpticCaptureDelegate) ((void(*)(id, SEL, id, id, id))oldOpticCaptureDelegate)(self, cmd, output, photo, error);
 }
 
+static void qsNativeCapturePhoto(id self, SEL cmd, void (^completion)(id result, NSError *error)) {
+    if (!activePendingImage(NO) || !completion) {
+        if (oldNativeCapturePhoto) ((void(*)(id, SEL, id))oldNativeCapturePhoto)(self, cmd, completion);
+        return;
+    }
+    void (^wrapped)(id, NSError *) = ^(id result, NSError *error) {
+        if (result) activePendingImage(YES);
+        completion(result, error);
+    };
+    if (oldNativeCapturePhoto) ((void(*)(id, SEL, id))oldNativeCapturePhoto)(self, cmd, wrapped);
+}
 static void qsOpticTakePhoto(id self, SEL cmd, void (^completion)(id result, NSError *error)) {
     if (!activePendingImage(NO) || !completion) {
         if (oldOpticTakePhoto) ((void(*)(id, SEL, id))oldOpticTakePhoto)(self, cmd, completion);
@@ -769,6 +803,10 @@ static void installQuicksnapHooksIfNeeded(void) {
     RKReplace(gatingMeta, "isScreenCaptureProtectionForcedForInternalBuildsWithMailbox:", "B24@0:8@16",
         (IMP)qsProtectForced, &oldProtectForced);
 
+    Class blockShotMeta = object_getClass(objc_getClass("MSGBlockScreenshotViewProvider"));
+    RKReplace(blockShotMeta, "createBlockScreenshotViewWithMailbox:", "@24@0:8@16",
+        (IMP)qsBlockShotCreate, &oldBlockShotCreate);
+
     Class protectedView = objc_getClass("_TtC35MSGQuicksnapScreenCaptureProtection38MSGQuicksnapScreenCaptureProtectedView");
     RKReplace(protectedView, "initWithMailbox:includeEducationView:mediaManager:", "@36@0:8@16B24@28",
         (IMP)qsProtectedInitFull, &oldProtectedInitFull);
@@ -826,6 +864,9 @@ static void installQuicksnapHooksIfNeeded(void) {
     Class sampleBuf = objc_getClass("_TtC14MSGCameraOptic20IGCameraSampleBuffer");
     RKReplace(sampleBuf, "image", "@16@0:8", (IMP)qsSampleBufferImage, &oldSampleBufferImage);
 
+    Class nativeCam = objc_getClass("_TtC18MSGCameraKitNative22MSGNativeCameraManager");
+    RKReplace(nativeCam, "capturePhotoWithCompletion:", "v24@0:8@?16",
+        (IMP)qsNativeCapturePhoto, &oldNativeCapturePhoto);
     Class nativeDel = objc_getClass("_TtC18MSGCameraKitNativeP33_C4BFC000EE2DB3D7490FD296E46EA9A720PhotoCaptureDelegate");
     RKReplace(nativeDel, "captureOutput:didFinishProcessingPhoto:error:", "v40@0:8@16@24@32",
         (IMP)qsNativeCaptureOutput, &oldNativeCaptureDelegate);
@@ -850,6 +891,7 @@ void RSInstallQuicksnap(void) {
     if (!globalHooksInstalled) {
         globalHooksInstalled = YES;
         activeQSViewers = NSHashTable.weakObjectsHashTable;
+        activeQSProtectedViews = NSHashTable.weakObjectsHashTable;
         RKReplace(NSNotificationCenter.class, "postNotificationName:object:userInfo:", "v40@0:8@16@24@32",
             (IMP)qsNCPost, &oldNCPost);
         RKReplace(NSNotificationCenter.class, "postNotification:", "v24@0:8@16",
