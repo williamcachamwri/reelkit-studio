@@ -195,6 +195,51 @@ void RSInstallFeed(void) {
 }
 
 #ifndef RS_FEED_TEST
+@interface RS579TabRowCell : UITableViewCell
+@property(nonatomic,strong) UIImageView *iconView;
+@property(nonatomic,strong) UILabel *titleLabel;
+@property(nonatomic,strong) UILabel *statusLabel;
+@end
+@implementation RS579TabRowCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)rid {
+    if ((self=[super initWithStyle:style reuseIdentifier:rid])) {
+        self.backgroundColor=RSFBSurface();
+        self.contentView.backgroundColor=RSFBSurface();
+        UIView *sel=[UIView new];
+        sel.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.45];
+        self.selectedBackgroundView=sel;
+        _iconView=[UIImageView new];
+        _iconView.contentMode=UIViewContentModeScaleAspectFit;
+        _iconView.tintColor=RSFBText();
+        _iconView.translatesAutoresizingMaskIntoConstraints=NO;
+        _titleLabel=[UILabel new];
+        _titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        _titleLabel.textColor=RSFBText();
+        _titleLabel.translatesAutoresizingMaskIntoConstraints=NO;
+        _statusLabel=[UILabel new];
+        _statusLabel.font=[UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+        _statusLabel.textColor=RSFBSubtext();
+        _statusLabel.translatesAutoresizingMaskIntoConstraints=NO;
+        [_statusLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [self.contentView addSubview:_iconView];
+        [self.contentView addSubview:_titleLabel];
+        [self.contentView addSubview:_statusLabel];
+        [NSLayoutConstraint activateConstraints:@[
+            [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_iconView.widthAnchor constraintEqualToConstant:26],
+            [_iconView.heightAnchor constraintEqualToConstant:26],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:14],
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:14],
+            [_titleLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-14],
+            [_statusLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:12],
+            [_statusLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-12],
+            [_statusLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]]];
+    }
+    return self;
+}
+@end
+
 @interface RS579TabsController : UITableViewController
 @property(nonatomic,copy) NSArray<NSString *> *original;
 @property(nonatomic,copy) NSDictionary<NSString *,NSString *> *names;
@@ -204,15 +249,22 @@ void RSInstallFeed(void) {
 @implementation RS579TabsController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title=@"Sắp xếp tab";
-    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"Đặt lại"
+    self.title=@"Thanh tab";
+    RSApplyFBTableStyle(self.tableView);
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+    UIBarButtonItem *reset=[[UIBarButtonItem alloc] initWithTitle:@"Đặt lại"
         style:UIBarButtonItemStylePlain target:self action:@selector(resetOrder)];
+    reset.tintColor=RSFBText();
+    [reset setTitleTextAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:15 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
+    self.navigationItem.rightBarButtonItem=reset;
     self.tableView.editing=YES;
     self.tableView.allowsSelectionDuringEditing=YES;
-    self.tableView.rowHeight=54;
 }
+- (void)goBack {[self.navigationController popViewControllerAnimated:YES];}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+    self.tableView.backgroundColor=RSFBSurface();
     id bar=recentBar;
     NSArray *items=objc_getAssociatedObject(bar,&fullBar);
     self.original=keysFor(items) ?: @[];
@@ -245,22 +297,32 @@ void RSInstallFeed(void) {
     applyTabs();
     [self.tableView reloadData];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {return 1;}
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {return self.order.count;}
-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
-    if (!self.order.count) return @"Chưa tìm thấy thanh tab. Quay lại Bảng tin rồi mở lại mục này.";
-    return RSOn(@"customTabs") ? @"Chạm để ẩn hoặc hiện. Kéo tay nắm để đổi thứ tự. Giữ ít nhất hai tab, gồm tab đầu tiên ban đầu. Tab đang xem được giữ lại khi áp dụng." :
-        @"Kéo để sắp xếp, chạm để ẩn hoặc hiện. Bật tùy chỉnh thanh tab trong ReelKit để áp dụng.";
+- (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)section {
+    NSString *sub=!self.order.count
+        ? @"Chưa tìm thấy thanh tab. Quay lại Bảng tin rồi mở lại mục này."
+        : (RSOn(@"customTabs") ? @"Chạm để ẩn hoặc hiện. Kéo tay nắm để đổi thứ tự. Giữ ít nhất hai tab, gồm tab đầu tiên ban đầu." :
+            @"Kéo để sắp xếp, chạm để ẩn hoặc hiện. Bật tùy chỉnh thanh tab trong ReelKit để áp dụng.");
+    return RSFBSectionHeader(@"Ẩn và sắp xếp tab",sub,YES);
 }
+- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)section {return UITableViewAutomaticDimension;}
+- (CGFloat)tableView:(UITableView *)tv estimatedHeightForHeaderInSection:(NSInteger)section {return 72;}
+- (CGFloat)tableView:(UITableView *)tv heightForFooterInSection:(NSInteger)section {return CGFLOAT_MIN;}
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *cell=[tv dequeueReusableCellWithIdentifier:@"RS579Tab"] ?:
-        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RS579Tab"];
+    RS579TabRowCell *cell=[tv dequeueReusableCellWithIdentifier:@"RS579Tab"] ?:
+        [[RS579TabRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RS579Tab"];
+    cell.backgroundColor=RSFBSurface();
+    cell.contentView.backgroundColor=RSFBSurface();
     NSString *key=self.order[ip.row];
     BOOL hidden=[self.hidden containsObject:key],pinned=[key isEqual:self.original.firstObject];
-    UIListContentConfiguration *cfg=cell.defaultContentConfiguration;
-    cfg.text=self.names[key];
-    cfg.image=[UIImage systemImageNamed:pinned?@"lock.fill":hidden?@"eye.slash":@"eye"];
-    cfg.textProperties.color=hidden?UIColor.secondaryLabelColor:UIColor.labelColor;
-    cell.contentConfiguration=cfg;
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+    cell.iconView.image=[UIImage systemImageNamed:pinned?@"lock":hidden?@"eye.slash":@"eye" withConfiguration:cfg];
+    cell.iconView.tintColor=hidden?RSFBSubtext():RSFBText();
+    cell.titleLabel.text=self.names[key];
+    cell.titleLabel.textColor=hidden?RSFBSubtext():RSFBText();
+    cell.statusLabel.text=pinned?@"Luôn hiện":hidden?@"Ẩn":@"Hiện";
+    cell.statusLabel.textColor=RSFBSubtext();
     cell.showsReorderControl=YES;
     cell.accessibilityValue=pinned?@"Luôn hiện":hidden?@"Ẩn":@"Hiện";
     return cell;
@@ -292,6 +354,6 @@ void RSInstallFeed(void) {
 }
 @end
 UIViewController *RSTabsController(void) {
-    return [[RS579TabsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    return [[RS579TabsController alloc] initWithStyle:UITableViewStyleGrouped];
 }
 #endif
