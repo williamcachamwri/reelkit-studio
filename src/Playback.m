@@ -10,10 +10,16 @@ static const NSUInteger maxHistory=50;
 static char stateKey;
 static IMP finishedIMP,loopIMP,edgeIMP,jumpIMP,minIMP,minRemIMP,likeIMP,waitAnimIMP,delayTapIMP,zoneIMP;
 static IMP multiTapIMP,determineDirIMP,withinRemIMP;
+static IMP shortsModelInitIMP,compStartIMP,compPauseIMP,manualPauseIMP,feedStoryMountIMP;
 static _Thread_local NSInteger rsForcedEdgeDir=-1;
 static NSTimer *sleepTimer;
 static NSDate *deadline;
 static NSHashTable *sessions;
+static NSCache<NSString *,NSDictionary *> *metaCache;
+static NSCache<NSString *,UIImage *> *thumbCache;
+static NSMutableDictionary<NSString *,NSMutableDictionary *> *thumbState;
+static NSMutableSet<NSString *> *inFlightThumbs;
+static dispatch_queue_t thumbQueue;
 static NSDictionary *previousLaunch,*requested;
 static double requestExpires;
 static double resumeGraceUntil;
@@ -42,11 +48,330 @@ static BOOL yes(id o,const char *s){
 static double number(id o,const char *s){
     return RKMatch(o,s,"d16@0:8") ? ((double(*)(id,SEL))objc_msgSend)(o,sel_registerName(s)) : NAN;
 }
-static NSString *keyFor(id p){
-    id value=obj(obj(p,"currentVideoPlaybackItem"),"videoID");
+static NSString *numericID(id value){
     if ([value isKindOfClass:NSNumber.class]) value=[value stringValue];
     if (![value isKindOfClass:NSString.class] || ![value length] || [value length]>32) return nil;
     return [value rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location==NSNotFound?value:nil;
+}
+static NSString *keyFor(id p){
+    return numericID(obj(obj(p,"currentVideoPlaybackItem"),"videoID"));
+}
+static void ensureMetaAndThumbStores(void){
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        metaCache=[NSCache new];
+        metaCache.countLimit=200;
+        thumbCache=[NSCache new];
+        thumbCache.countLimit=60;
+        thumbCache.totalCostLimit=4*1024*1024;
+        thumbState=[NSMutableDictionary dictionary];
+        inFlightThumbs=[NSMutableSet set];
+        dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0);
+        thumbQueue=dispatch_queue_create("com.reelkit.history.thumbs",attr);
+    });
+}
+static NSString *cleanMetaText(id value,NSUInteger maxLen,BOOL rejectDigitsOnly){
+    if ([value isKindOfClass:NSAttributedString.class]) value=((NSAttributedString *)value).string;
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSArray<NSString *> *parts=[(NSString *)value componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *nonEmpty=[NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *part in parts) {
+        if (part.length) [nonEmpty addObject:part];
+    }
+    if (!nonEmpty.count) return nil;
+    NSString *joined=[nonEmpty componentsJoinedByString:@" "];
+    if (rejectDigitsOnly && [joined rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location==NSNotFound) {
+        return nil;
+    }
+    if (joined.length>maxLen) {
+        NSRange range=[joined rangeOfComposedCharacterSequenceAtIndex:maxLen-1];
+        NSUInteger cut=range.location;
+        if (cut==0) cut=NSMaxRange(range);
+        joined=[[joined substringToIndex:MIN(cut,joined.length)] stringByAppendingString:@"…"];
+    }
+    return joined;
+}
+static NSURL *httpsURLFromValue(id value){
+    if (!value) return nil;
+    if ([value isKindOfClass:NSURL.class]) {
+        NSURL *u=value;
+        return ([u.scheme.lowercaseString isEqual:@"https"] && u.host.length) ? u : nil;
+    }
+    if ([value isKindOfClass:NSString.class]) {
+        NSURL *u=[NSURL URLWithString:value];
+        return (u && [u.scheme.lowercaseString isEqual:@"https"] && u.host.length) ? u : nil;
+    }
+    NSURL *u=httpsURLFromValue(obj(value,"uri")) ?: httpsURLFromValue(obj(value,"URL")) ?: httpsURLFromValue(obj(value,"url"));
+    return u;
+}
+static id firstArrayItem(id value){
+    return [value isKindOfClass:NSArray.class] ? ((NSArray *)value).firstObject : nil;
+}
+static void cacheMeta(NSString *vid,NSString *caption,NSString *author,NSURL *thumbURL){
+    vid=numericID(vid);
+    if (!vid.length || (!caption.length && !author.length && !thumbURL)) return;
+    ensureMetaAndThumbStores();
+    @synchronized(metaCache) {
+        NSDictionary *old=[metaCache objectForKey:vid];
+        NSMutableDictionary *merged=old ? [old mutableCopy] : [NSMutableDictionary dictionary];
+        if (caption.length && !merged[@"caption"]) merged[@"caption"]=caption;
+        if (author.length && !merged[@"author"]) merged[@"author"]=author;
+        if (thumbURL && !merged[@"thumbURL"]) merged[@"thumbURL"]=thumbURL;
+        if (merged.count) [metaCache setObject:merged forKey:vid];
+    }
+}
+static NSDictionary *cachedMeta(NSString *vid){
+    vid=numericID(vid);
+    if (!vid.length) return nil;
+    ensureMetaAndThumbStores();
+    @synchronized(metaCache) {
+        return [metaCache objectForKey:vid];
+    }
+}
+static void extractMeta(id story,id videoFrag,id playbackItem,NSString *fallbackID){
+    @try {
+        id media=obj(firstArrayItem(obj(story,"attachments")),"media");
+        id actor=firstArrayItem(obj(story,"actors"));
+        NSString *author=cleanMetaText(obj(actor,"name"),80,NO);
+        if (!author.length) author=cleanMetaText(obj(obj(media,"owner"),"name"),80,NO);
+        if (!author.length) author=cleanMetaText(obj(obj(media,"ownerAsPage"),"name"),80,NO);
+        if (!author.length) author=cleanMetaText(obj(firstArrayItem(obj(obj(media,"containerStory"),"actors")),"name"),80,NO);
+        if (!author.length) author=cleanMetaText(obj(playbackItem,"owner"),80,YES);
+
+        NSString *caption=cleanMetaText(obj(obj(story,"message"),"text"),160,NO);
+        if (!caption.length) caption=cleanMetaText(obj(obj(story,"translatedMessageForViewer"),"text"),160,NO);
+        if (!caption.length) caption=cleanMetaText(obj(obj(obj(media,"containerStory"),"message"),"text"),160,NO);
+        if (!caption.length) caption=cleanMetaText(obj(obj(story,"attachedStory"),"message"),160,NO);
+        if (!caption.length) caption=cleanMetaText(obj(playbackItem,"title"),160,NO);
+
+        NSURL *thumbURL=httpsURLFromValue(obj(playbackItem,"firstFrameThumbnailURL"));
+        if (!thumbURL) thumbURL=httpsURLFromValue(obj(media,"firstFrameThumbnail"));
+        if (!thumbURL) thumbURL=httpsURLFromValue(obj(videoFrag,"playerImage"));
+
+        NSString *vid=numericID(obj(playbackItem,"videoID"))
+            ?: numericID(obj(videoFrag,"graphQLID"))
+            ?: numericID(obj(media,"graphQLID"))
+            ?: numericID(obj(media,"videoID"))
+            ?: numericID(fallbackID);
+        if (vid.length) cacheMeta(vid,caption,author,thumbURL);
+        NSString *fbID=numericID(fallbackID);
+        if (fbID.length && ![fbID isEqual:vid]) cacheMeta(fbID,caption,author,thumbURL);
+    } @catch (NSException *exc) {
+    }
+}
+static NSString *thumbsDirectory(void){
+    static NSString *dir;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        NSString *base=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
+        dir=[base stringByAppendingPathComponent:@"ReelKitHistoryThumbs"];
+    });
+    return dir;
+}
+static NSString *thumbPathForID(NSString *clip){
+    NSString *safe=numericID(clip);
+    if (!safe.length) return nil;
+    return [thumbsDirectory() stringByAppendingPathComponent:[safe stringByAppendingString:@".jpg"]];
+}
+static NSMutableDictionary *thumbEntryLocked(NSString *clip,BOOL create){
+    NSMutableDictionary *entry=thumbState[clip];
+    if (!entry && create) {
+        entry=[NSMutableDictionary dictionary];
+        NSString *path=thumbPathForID(clip);
+        BOOL exists=path && [NSFileManager.defaultManager fileExistsAtPath:path];
+        entry[@"hasFile"]=@(exists);
+        entry[@"savedAt"]=@(NAN);
+        entry[@"lastAttempt"]=@(NAN);
+        entry[@"isFallback"]=@(NO);
+        thumbState[clip]=entry;
+    }
+    return entry;
+}
+static UIImage *renderOptimizedThumb(UIImage *src){
+    if (![src isKindOfClass:UIImage.class] || src.size.width<2 || src.size.height<2) return nil;
+    CGSize target=CGSizeMake(126,192);
+    UIGraphicsImageRendererFormat *fmt=[UIGraphicsImageRendererFormat preferredFormat];
+    fmt.scale=1.0;
+    fmt.opaque=YES;
+    UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:target format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
+        [UIColor.blackColor setFill];
+        UIRectFill((CGRect){CGPointZero,target});
+        CGFloat sw=src.size.width,sh=src.size.height;
+        CGFloat scale=MAX(target.width/sw,target.height/sh);
+        CGFloat dw=sw*scale,dh=sh*scale;
+        [src drawInRect:CGRectMake((target.width-dw)*0.5,(target.height-dh)*0.5,dw,dh)];
+    }];
+}
+static void writeThumbImageAsync(NSString *clip,UIImage *raw,double seconds,BOOL isFallback){
+    NSString *safe=numericID(clip);
+    if (!safe.length || ![raw isKindOfClass:UIImage.class]) return;
+    ensureMetaAndThumbStores();
+    dispatch_async(thumbQueue,^{
+        UIImage *small=renderOptimizedThumb(raw);
+        if (!small) return;
+        NSData *jpeg=UIImageJPEGRepresentation(small,0.62);
+        if (!jpeg.length) return;
+        NSString *dir=thumbsDirectory();
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path=thumbPathForID(safe);
+        if (!path || ![jpeg writeToFile:path options:NSDataWritingAtomic error:nil]) return;
+        NSUInteger cost=(NSUInteger)(small.size.width*small.size.height*4);
+        [thumbCache setObject:small forKey:safe cost:cost];
+        @synchronized(thumbState) {
+            NSMutableDictionary *st=thumbEntryLocked(safe,YES);
+            st[@"hasFile"]=@(YES);
+            st[@"savedAt"]=@(isfinite(seconds)?seconds:0.0);
+            st[@"isFallback"]=@(isFallback);
+        }
+    });
+}
+static void markThumbAttemptFinished(NSString *clip){
+    dispatch_async(thumbQueue,^{
+        [inFlightThumbs removeObject:clip];
+    });
+}
+static NSURL *firstProgressiveURL(NSArray<NSURL *> *urls){
+    NSURL *fallback=nil;
+    for (NSURL *u in urls) {
+        if (![u isKindOfClass:NSURL.class] || ![u.scheme.lowercaseString isEqual:@"https"]) continue;
+        NSString *ext=u.pathExtension.lowercaseString;
+        if ([ext isEqual:@"m3u8"] || [ext isEqual:@"mpd"]) continue;
+        if ([ext isEqual:@"mp4"]) return u;
+        if (!fallback) fallback=u;
+    }
+    return fallback;
+}
+static void captureThumbFromAsset(NSString *clip,AVAsset *asset,double seconds,NSURL *fallbackURL,BOOL allowFallbackURL){
+    NSString *safe=numericID(clip);
+    if (!safe.length) return;
+    ensureMetaAndThumbStores();
+    double target=(isfinite(seconds) && seconds>=0)?seconds:0.0;
+    dispatch_async(thumbQueue,^{
+        if ([inFlightThumbs containsObject:safe]) return;
+        [inFlightThumbs addObject:safe];
+        UIImage *img=nil;
+        if (asset) {
+            AVAssetImageGenerator *gen=[[AVAssetImageGenerator alloc] initWithAsset:asset];
+            gen.appliesPreferredTrackTransform=YES;
+            gen.maximumSize=CGSizeMake(126,192);
+            gen.requestedTimeToleranceBefore=CMTimeMake(1,2);
+            gen.requestedTimeToleranceAfter=CMTimeMake(1,2);
+            CGImageRef cg=[gen copyCGImageAtTime:CMTimeMakeWithSeconds(target,600) actualTime:NULL error:nil];
+            if (cg) {
+                img=[UIImage imageWithCGImage:cg];
+                CGImageRelease(cg);
+            }
+        }
+        if (img) {
+            UIImage *small=renderOptimizedThumb(img);
+            NSData *jpeg=small ? UIImageJPEGRepresentation(small,0.62) : nil;
+            if (jpeg.length) {
+                [NSFileManager.defaultManager createDirectoryAtPath:thumbsDirectory() withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *path=thumbPathForID(safe);
+                if (path && [jpeg writeToFile:path options:NSDataWritingAtomic error:nil]) {
+                    [thumbCache setObject:small forKey:safe cost:(NSUInteger)(small.size.width*small.size.height*4)];
+                    @synchronized(thumbState) {
+                        NSMutableDictionary *st=thumbEntryLocked(safe,YES);
+                        st[@"hasFile"]=@(YES);
+                        st[@"savedAt"]=@(target);
+                        st[@"isFallback"]=@(NO);
+                    }
+                }
+            }
+            [inFlightThumbs removeObject:safe];
+            return;
+        }
+        if (allowFallbackURL && fallbackURL && [fallbackURL.scheme.lowercaseString isEqual:@"https"]) {
+            NSURLSessionDataTask *task=[NSURLSession.sharedSession dataTaskWithURL:fallbackURL completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+                if (data.length && !err) {
+                    UIImage *cover=[UIImage imageWithData:data];
+                    if (cover) writeThumbImageAsync(safe,cover,0.0,YES);
+                }
+                markThumbAttemptFinished(safe);
+            }];
+            [task resume];
+            return;
+        }
+        [inFlightThumbs removeObject:safe];
+    });
+}
+static void captureThumbForPlayback(NSString *clip,id playback,double seconds,BOOL forcePause,NSArray<NSURL *> *urls){
+    NSString *safe=numericID(clip);
+    if (!safe.length || !RSOn(@"resume")) return;
+    ensureMetaAndThumbStores();
+    double now=clockNow();
+    BOOL hasFile=NO,isFallback=NO;
+    @synchronized(thumbState) {
+        NSMutableDictionary *st=thumbEntryLocked(safe,YES);
+        hasFile=[st[@"hasFile"] boolValue];
+        isFallback=[st[@"isFallback"] boolValue];
+        double savedAt=[st[@"savedAt"] doubleValue];
+        double lastAttempt=[st[@"lastAttempt"] doubleValue];
+        if (!rsShouldCaptureThumb(hasFile,isFallback,savedAt,seconds,forcePause,now,lastAttempt)) return;
+        if (forcePause && isfinite(lastAttempt) && now-lastAttempt<0.25) return;
+        st[@"lastAttempt"]=@(now);
+    }
+    UIImage *shot=nil;
+    if (NSThread.isMainThread && playback) {
+        @try {
+            id raw=obj(playback,"currentScreenshot");
+            if ([raw isKindOfClass:UIImage.class] && ((UIImage *)raw).size.width>1 && ((UIImage *)raw).size.height>1)
+                shot=raw;
+        } @catch (NSException *exc) {
+            shot=nil;
+        }
+    }
+    if (shot) {
+        writeThumbImageAsync(safe,shot,seconds,NO);
+        return;
+    }
+    NSURL *mp4=firstProgressiveURL(urls);
+    AVURLAsset *asset=mp4 ? [AVURLAsset URLAssetWithURL:mp4 options:nil] : nil;
+    NSURL *cover=(!hasFile) ? cachedMeta(safe)[@"thumbURL"] : nil;
+    if (asset || cover) {
+        captureThumbFromAsset(safe,asset,seconds,cover,cover!=nil);
+    }
+}
+static void deleteThumbForID(NSString *clip){
+    NSString *safe=numericID(clip);
+    if (!safe.length) return;
+    ensureMetaAndThumbStores();
+    [thumbCache removeObjectForKey:safe];
+    @synchronized(thumbState) { [thumbState removeObjectForKey:safe]; }
+    dispatch_async(thumbQueue,^{
+        NSString *path=thumbPathForID(safe);
+        if (path) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    });
+}
+static void clearAllThumbs(void){
+    ensureMetaAndThumbStores();
+    [thumbCache removeAllObjects];
+    @synchronized(thumbState) { [thumbState removeAllObjects]; }
+    dispatch_async(thumbQueue,^{
+        [NSFileManager.defaultManager removeItemAtPath:thumbsDirectory() error:nil];
+    });
+}
+static void pruneThumbsKeeping(NSArray<NSDictionary *> *items){
+    ensureMetaAndThumbStores();
+    NSMutableSet<NSString *> *keep=[NSMutableSet setWithCapacity:items.count];
+    for (NSDictionary *item in items) {
+        NSString *safe=numericID(item[@"id"]);
+        if (safe.length) [keep addObject:safe];
+    }
+    dispatch_async(thumbQueue,^{
+        NSString *dir=thumbsDirectory();
+        NSArray<NSString *> *files=[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *name in files) {
+            if (![name.pathExtension.lowercaseString isEqual:@"jpg"]) continue;
+            NSString *stem=name.stringByDeletingPathExtension;
+            if (![keep containsObject:stem]) {
+                [NSFileManager.defaultManager removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+                [thumbCache removeObjectForKey:stem];
+                @synchronized(thumbState) { [thumbState removeObjectForKey:stem]; }
+            }
+        }
+    });
 }
 static BOOL canChange(id p){
     id m=obj(objc_getClass("_TtC23FBVideoPictureInPicture30FBVideoPictureInPictureManager"),"shared");
@@ -72,6 +397,7 @@ static void changeRate(id p,double speed){
 - (void)configure;
 - (void)releaseBackground;
 - (void)save;
+- (void)saveNow:(BOOL)forceThumb;
 - (void)advance:(id)player;
 - (BOOL)matches;
 @end
@@ -124,43 +450,72 @@ static NSArray<NSURL *> *urlsFromEntry(NSDictionary *entry) {
     }
     return out;
 }
-static void updateHistoryEntry(NSString *clip, double seconds, NSArray<NSURL *> *freshURLs) {
+static void updateHistoryEntry(NSString *clip,double seconds,NSArray<NSURL *> *freshURLs,NSString *caption,NSString *author) {
     if (!clip.length || !isfinite(seconds) || seconds<0) return;
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
     NSArray *existing=[defaults arrayForKey:historyKey];
     NSArray<NSString *> *savedURLs=urlStringsFromURLs(freshURLs);
-    if (!savedURLs.count && [existing isKindOfClass:NSArray.class]) {
+    NSString *savedCaption=caption;
+    NSString *savedAuthor=author;
+    if ([existing isKindOfClass:NSArray.class]) {
         for (NSDictionary *item in existing) {
             if ([item isKindOfClass:NSDictionary.class] && [item[@"id"] isEqual:clip]) {
-                NSArray *old=item[@"urls"];
-                if ([old isKindOfClass:NSArray.class] && old.count) savedURLs=old;
+                if (!savedURLs.count) {
+                    NSArray *old=item[@"urls"];
+                    if ([old isKindOfClass:NSArray.class] && old.count) savedURLs=old;
+                }
+                if (!savedCaption.length && [item[@"caption"] isKindOfClass:NSString.class]) savedCaption=item[@"caption"];
+                if (!savedAuthor.length && [item[@"author"] isKindOfClass:NSString.class]) savedAuthor=item[@"author"];
                 break;
             }
         }
     }
     NSMutableDictionary *entry=[@{@"id":clip,@"seconds":@(seconds),@"at":@((long long)NSDate.date.timeIntervalSince1970)} mutableCopy];
     if (savedURLs.count) entry[@"urls"]=savedURLs;
+    if (savedCaption.length) entry[@"caption"]=savedCaption;
+    if (savedAuthor.length) entry[@"author"]=savedAuthor;
     NSMutableArray *updated=[NSMutableArray arrayWithCapacity:maxHistory];
     [updated addObject:entry];
+    BOOL evicted=NO;
     if ([existing isKindOfClass:NSArray.class]) {
         for (NSDictionary *item in existing) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
             NSString *itemID=item[@"id"];
             if (![itemID isKindOfClass:NSString.class] || [itemID isEqual:clip]) continue;
+            if (updated.count>=maxHistory) { evicted=YES; continue; }
             [updated addObject:item];
-            if (updated.count>=maxHistory) break;
         }
     }
     [defaults setObject:updated forKey:historyKey];
+    if (evicted) pruneThumbsKeeping(updated);
 }
-- (void)save {
+static NSDictionary *historyEntryForID(NSString *clip){
+    if (!clip.length) return nil;
+    NSArray *existing=[NSUserDefaults.standardUserDefaults arrayForKey:historyKey];
+    if (![existing isKindOfClass:NSArray.class]) return nil;
+    for (NSDictionary *item in existing) {
+        if ([item isKindOfClass:NSDictionary.class] && [item[@"id"] isEqual:clip]) return item;
+    }
+    return nil;
+}
+- (void)saveNow:(BOOL)forceThumb {
     if (![self matches] || !RSOn(@"resume") || !canChange(self.player)) return;
     double t=number(self.player,"currentVideoTime");
-    if (!isfinite(t) || t<1 || self.returning) return;
-    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-    [defaults setObject:@{@"id":self.clip,@"seconds":@(t)} forKey:savedKey];
-    updateHistoryEntry(self.clip,t,RKExtractReelURLs(self.player));
-    self.lastWrite=clockNow();
+    if (!isfinite(t) || (!forceThumb && t<1) || t<0 || self.returning) return;
+    id item=obj(self.player,"currentVideoPlaybackItem");
+    extractMeta(nil,nil,item,self.clip);
+    NSDictionary *meta=cachedMeta(self.clip);
+    NSArray<NSURL *> *urls=RKExtractReelURLs(self.player);
+    if (t>=1) {
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        [defaults setObject:@{@"id":self.clip,@"seconds":@(t)} forKey:savedKey];
+        updateHistoryEntry(self.clip,t,urls,meta[@"caption"],meta[@"author"]);
+        self.lastWrite=clockNow();
+    }
+    captureThumbForPlayback(self.clip,self.player,t,forceThumb,urls);
+}
+- (void)save {
+    [self saveNow:NO];
 }
 - (void)advance:(id)p {
     if (!RSOn(@"auto") || inResumeGrace() || self.advancePending || p!=self.player || ![self matches] ||
@@ -226,6 +581,8 @@ static void openHistoryReel(NSString *videoID, double seconds) {
 
 @interface RSHistoryPlayerViewController : UIViewController
 @property(nonatomic,copy) NSString *clip;
+@property(nonatomic,copy) NSString *caption;
+@property(nonatomic,copy) NSString *author;
 @property(nonatomic,copy) NSArray<NSURL *> *urls;
 @property(nonatomic) double startTime;
 @property(nonatomic) BOOL startMuted;
@@ -306,14 +663,17 @@ static void openHistoryReel(NSString *videoID, double seconds) {
     UIAction *miniNow=[UIAction actionWithTitle:@"Thu nhỏ ngay" image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction *a){
         [weakSelf closeToMini];
     }];
-    menuBtn.menu=[UIMenu menuWithTitle:[NSString stringWithFormat:@"Reel %@",self.clip] children:@[miniNow,openInFB]];
+    NSString *headerText=self.author.length ? self.author : (self.caption.length ? self.caption : @"Lịch sử Reel");
+    NSString *menuTitle=self.author.length ? self.author : (self.caption.length ? self.caption : [NSString stringWithFormat:@"Reel %@",self.clip]);
+    menuBtn.menu=[UIMenu menuWithTitle:menuTitle children:@[miniNow,openInFB]];
     [self.view addSubview:menuBtn];
 
-    UIButton *titleBadge=[UIButton buttonWithType:UIButtonTypeCustom];
-    [titleBadge setTitle:@"Lịch sử Reel" forState:UIControlStateNormal];
-    [titleBadge setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    titleBadge.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    titleBadge.userInteractionEnabled=NO;
+    UILabel *titleBadge=[UILabel new];
+    titleBadge.text=headerText;
+    titleBadge.textColor=UIColor.whiteColor;
+    titleBadge.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    titleBadge.textAlignment=NSTextAlignmentCenter;
+    titleBadge.lineBreakMode=NSLineBreakByTruncatingTail;
     titleBadge.translatesAutoresizingMaskIntoConstraints=NO;
     [self.view addSubview:titleBadge];
 
@@ -381,6 +741,8 @@ static void openHistoryReel(NSString *videoID, double seconds) {
         [menuBtn.centerYAnchor constraintEqualToAnchor:back.centerYAnchor],
         [menuBtn.widthAnchor constraintEqualToConstant:40],
         [menuBtn.heightAnchor constraintEqualToConstant:40],
+        [titleBadge.leadingAnchor constraintGreaterThanOrEqualToAnchor:back.trailingAnchor constant:12],
+        [titleBadge.trailingAnchor constraintLessThanOrEqualToAnchor:menuBtn.leadingAnchor constant:-12],
         [titleBadge.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [titleBadge.centerYAnchor constraintEqualToAnchor:back.centerYAnchor],
         [self.playPauseBtn.centerXAnchor constraintEqualToAnchor:self.controlsOverlay.centerXAnchor],
@@ -473,6 +835,13 @@ static void openHistoryReel(NSString *videoID, double seconds) {
             [weak.spinner stopAnimating];
             double speed=rsSpeed(RSNumber(@"speed"));
             if (!weak.pausedByUser) [p playImmediatelyAtRate:(float)speed];
+            NSString *clip=weak.clip;
+            if (clip.length && target>=0 && p.currentItem.asset) {
+                ensureMetaAndThumbStores();
+                BOOL hasThumb=NO;
+                @synchronized(thumbState) { hasThumb=[thumbEntryLocked(clip,YES)[@"hasFile"] boolValue]; }
+                if (!hasThumb) captureThumbFromAsset(clip,p.currentItem.asset,target,nil,NO);
+            }
         }];
         return;
     }
@@ -512,8 +881,12 @@ static void openHistoryReel(NSString *videoID, double seconds) {
 - (void)toggleControls { [self setControlsShown:!self.controlsVisible]; }
 - (void)togglePlay {
     self.pausedByUser=!self.pausedByUser;
-    if (self.pausedByUser) [self.player pause];
-    else [self.player playImmediatelyAtRate:(float)rsSpeed(RSNumber(@"speed"))];
+    if (self.pausedByUser) {
+        [self.player pause];
+        [self saveProgress];
+        if (self.player.currentItem.asset)
+            captureThumbFromAsset(self.clip,self.player.currentItem.asset,self.position,nil,NO);
+    } else [self.player playImmediatelyAtRate:(float)rsSpeed(RSNumber(@"speed"))];
     UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightMedium];
     [self.playPauseBtn setImage:[UIImage systemImageNamed:self.pausedByUser?@"play.fill":@"pause.fill" withConfiguration:cfg] forState:UIControlStateNormal];
     [self scheduleHide];
@@ -565,10 +938,12 @@ static void openHistoryReel(NSString *videoID, double seconds) {
 }
 - (void)saveProgress {
     if (RSOn(@"resume") && self.clip.length && self.position>=1)
-        updateHistoryEntry(self.clip,self.position,self.urls);
+        updateHistoryEntry(self.clip,self.position,self.urls,self.caption,self.author);
 }
 - (void)openInFacebook {
     [self saveProgress];
+    AVAsset *asset=self.player.currentItem.asset;
+    if (asset && self.clip.length) captureThumbFromAsset(self.clip,asset,self.position,nil,NO);
     [self.tickTimer invalidate];
     [self.hideTimer invalidate];
     [self.player pause];
@@ -582,6 +957,8 @@ static void openHistoryReel(NSString *videoID, double seconds) {
     if (self.handedToMini) return;
     self.handedToMini=YES;
     [self saveProgress];
+    AVAsset *asset=self.player.currentItem.asset;
+    if (asset && self.clip.length) captureThumbFromAsset(self.clip,asset,self.position,nil,NO);
     [self.tickTimer invalidate];
     [self.hideTimer invalidate];
     [self.player pause];
@@ -614,8 +991,12 @@ void RSReopenHistoryEntry(NSString *clip, NSArray<NSURL *> *urls, double seconds
     if (!clip.length || !urls.count) return;
     UIViewController *host=topPresenter();
     if (!host || !host.viewIfLoaded.window) return;
+    NSDictionary *entry=historyEntryForID(clip);
+    NSDictionary *meta=cachedMeta(clip);
     RSHistoryPlayerViewController *vc=[RSHistoryPlayerViewController new];
     vc.clip=clip;
+    vc.caption=entry[@"caption"] ?: meta[@"caption"];
+    vc.author=entry[@"author"] ?: meta[@"author"];
     vc.urls=urls;
     vc.startTime=seconds;
     vc.startMuted=muted;
@@ -634,7 +1015,10 @@ void RSOpenLast(void) {
 }
 
 @interface RSHistoryRowCell : UITableViewCell
-@property(nonatomic,strong) UIImageView *iconView;
+@property(nonatomic,copy) NSString *representedID;
+@property(nonatomic,strong) UIView *thumbContainer;
+@property(nonatomic,strong) UIImageView *thumbView;
+@property(nonatomic,strong) UIImageView *placeholderView;
 @property(nonatomic,strong) UILabel *titleLabel;
 @property(nonatomic,strong) UILabel *subtitleLabel;
 @end
@@ -646,35 +1030,67 @@ void RSOpenLast(void) {
         UIView *sel=[UIView new];
         sel.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.45];
         self.selectedBackgroundView=sel;
-        _iconView=[UIImageView new];
-        _iconView.contentMode=UIViewContentModeScaleAspectFit;
-        _iconView.tintColor=RSFBText();
-        _iconView.translatesAutoresizingMaskIntoConstraints=NO;
+        _thumbContainer=[UIView new];
+        _thumbContainer.layer.cornerRadius=8;
+        _thumbContainer.layer.masksToBounds=YES;
+        _thumbContainer.layer.borderWidth=0.5;
+        _thumbContainer.layer.borderColor=[RSFBDivider() colorWithAlphaComponent:.7].CGColor;
+        _thumbContainer.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.28];
+        _thumbContainer.translatesAutoresizingMaskIntoConstraints=NO;
+        _thumbView=[UIImageView new];
+        _thumbView.contentMode=UIViewContentModeScaleAspectFill;
+        _thumbView.clipsToBounds=YES;
+        _thumbView.translatesAutoresizingMaskIntoConstraints=NO;
+        _placeholderView=[UIImageView new];
+        _placeholderView.contentMode=UIViewContentModeScaleAspectFit;
+        _placeholderView.tintColor=RSFBSubtext();
+        _placeholderView.translatesAutoresizingMaskIntoConstraints=NO;
+        [_thumbContainer addSubview:_thumbView];
+        [_thumbContainer addSubview:_placeholderView];
         _titleLabel=[UILabel new];
-        _titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        _titleLabel.font=[UIFont systemFontOfSize:15.5 weight:UIFontWeightMedium];
         _titleLabel.textColor=RSFBText();
+        _titleLabel.numberOfLines=2;
         _titleLabel.translatesAutoresizingMaskIntoConstraints=NO;
         _subtitleLabel=[UILabel new];
-        _subtitleLabel.font=[UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+        _subtitleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
         _subtitleLabel.textColor=RSFBSubtext();
+        _subtitleLabel.numberOfLines=2;
         _subtitleLabel.translatesAutoresizingMaskIntoConstraints=NO;
         UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel,_subtitleLabel]];
         stack.axis=UILayoutConstraintAxisVertical;
-        stack.spacing=2;
+        stack.spacing=3;
         stack.translatesAutoresizingMaskIntoConstraints=NO;
-        [self.contentView addSubview:_iconView];
+        [self.contentView addSubview:_thumbContainer];
         [self.contentView addSubview:stack];
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
-            [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:26],
-            [_iconView.heightAnchor constraintEqualToConstant:26],
-            [stack.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:14],
+            [_thumbContainer.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_thumbContainer.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_thumbContainer.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [_thumbContainer.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [_thumbContainer.widthAnchor constraintEqualToConstant:42],
+            [_thumbContainer.heightAnchor constraintEqualToConstant:64],
+            [_thumbView.leadingAnchor constraintEqualToAnchor:_thumbContainer.leadingAnchor],
+            [_thumbView.trailingAnchor constraintEqualToAnchor:_thumbContainer.trailingAnchor],
+            [_thumbView.topAnchor constraintEqualToAnchor:_thumbContainer.topAnchor],
+            [_thumbView.bottomAnchor constraintEqualToAnchor:_thumbContainer.bottomAnchor],
+            [_placeholderView.centerXAnchor constraintEqualToAnchor:_thumbContainer.centerXAnchor],
+            [_placeholderView.centerYAnchor constraintEqualToAnchor:_thumbContainer.centerYAnchor],
+            [_placeholderView.widthAnchor constraintEqualToConstant:20],
+            [_placeholderView.heightAnchor constraintEqualToConstant:20],
+            [stack.leadingAnchor constraintEqualToAnchor:_thumbContainer.trailingAnchor constant:14],
             [stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
-            [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12],
-            [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12]]];
+            [stack.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [stack.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [stack.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10]]];
     }
     return self;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.representedID=nil;
+    self.thumbView.image=nil;
+    self.placeholderView.hidden=NO;
 }
 @end
 
@@ -703,6 +1119,7 @@ void RSOpenLast(void) {
     if ([saved isKindOfClass:NSArray.class]) {
         for (id item in saved) if ([item isKindOfClass:NSDictionary.class] && [item[@"id"] isKindOfClass:NSString.class]) [self.items addObject:item];
     }
+    pruneThumbsKeeping(self.items);
     [self.tableView reloadData];
 }
 - (void)clearAll {
@@ -713,6 +1130,7 @@ void RSOpenLast(void) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Xóa" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
         [self.items removeAllObjects];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:historyKey];
+        clearAllThumbs();
         [self.tableView reloadData];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -735,19 +1153,56 @@ void RSOpenLast(void) {
     cell.contentView.backgroundColor=RSFBSurface();
     NSDictionary *entry=self.items[ip.row];
     NSString *vid=entry[@"id"];
+    NSDictionary *liveMeta=cachedMeta(vid);
+    NSString *caption=cleanMetaText(entry[@"caption"],160,NO) ?: liveMeta[@"caption"];
+    NSString *author=cleanMetaText(entry[@"author"],80,YES) ?: liveMeta[@"author"];
     int sec=MAX(0,(int)llround([entry[@"seconds"] doubleValue]));
     NSString *timeText=[NSString stringWithFormat:@"%d:%02d",sec/60,sec%60];
     double at=[entry[@"at"] doubleValue];
     NSString *whenText=at>0 ? [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:at]
         dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle] : @"";
     BOOL hasDirect=urlsFromEntry(entry).count>0;
-    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
-    cell.iconView.image=[UIImage systemImageNamed:hasDirect?@"play.rectangle":@"arrow.up.right.square" withConfiguration:cfg];
-    cell.iconView.tintColor=RSFBText();
-    cell.titleLabel.text=[NSString stringWithFormat:@"Reel %@",vid];
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightRegular];
+    cell.representedID=vid;
+    cell.thumbContainer.layer.borderColor=[RSFBDivider() colorWithAlphaComponent:.7].CGColor;
+    cell.thumbContainer.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.28];
+    cell.placeholderView.image=[UIImage systemImageNamed:hasDirect?@"play.rectangle":@"arrow.up.right.square" withConfiguration:cfg];
+    cell.placeholderView.tintColor=RSFBSubtext();
+    ensureMetaAndThumbStores();
+    UIImage *cached=[thumbCache objectForKey:vid];
+    if (cached) {
+        cell.thumbView.image=cached;
+        cell.placeholderView.hidden=YES;
+    } else {
+        cell.thumbView.image=nil;
+        cell.placeholderView.hidden=NO;
+        NSString *path=thumbPathForID(vid);
+        if (path) {
+            __weak RSHistoryRowCell *weakCell=cell;
+            dispatch_async(thumbQueue,^{
+                UIImage *diskImg=[UIImage imageWithContentsOfFile:path];
+                if (!diskImg) return;
+                NSUInteger cost=(NSUInteger)(diskImg.size.width*diskImg.size.height*4);
+                [thumbCache setObject:diskImg forKey:vid cost:cost];
+                dispatch_async(dispatch_get_main_queue(),^{
+                    RSHistoryRowCell *c=weakCell;
+                    if (c && [c.representedID isEqual:vid]) {
+                        c.thumbView.image=diskImg;
+                        c.placeholderView.hidden=YES;
+                    }
+                });
+            });
+        }
+    }
+    NSString *primary=caption.length ? caption : (author.length ? author : [NSString stringWithFormat:@"Reel %@",vid]);
+    NSMutableArray<NSString *> *parts=[NSMutableArray arrayWithCapacity:4];
+    if (caption.length && author.length) [parts addObject:author];
+    [parts addObject:[NSString stringWithFormat:@"Đã xem đến %@",timeText]];
+    if (whenText.length) [parts addObject:whenText];
+    [parts addObject:hasDirect?@"Phát riêng":@"Mở FB"];
+    cell.titleLabel.text=primary;
     cell.titleLabel.textColor=RSFBText();
-    NSString *modeText=hasDirect ? @"Phát riêng" : @"Mở FB";
-    cell.subtitleLabel.text=whenText.length ? [NSString stringWithFormat:@"%@  •  %@  •  %@",timeText,whenText,modeText] : [NSString stringWithFormat:@"Đã xem đến %@  •  %@",timeText,modeText];
+    cell.subtitleLabel.text=[parts componentsJoinedByString:@"  •  "];
     cell.subtitleLabel.textColor=RSFBSubtext();
     cell.accessoryType=UITableViewCellAccessoryNone;
     return cell;
@@ -769,8 +1224,10 @@ void RSOpenLast(void) {
 }
 - (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)ip {
     if (style!=UITableViewCellEditingStyleDelete) return;
+    NSString *vid=self.items[ip.row][@"id"];
     [self.items removeObjectAtIndex:ip.row];
     [NSUserDefaults.standardUserDefaults setObject:self.items forKey:historyKey];
+    if ([vid isKindOfClass:NSString.class]) deleteThumbForID(vid);
     [tv deleteRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 @end
@@ -787,9 +1244,13 @@ void RSPlayerShown(UIViewController *vc) {
     }
     s.visible=YES;
 }
+void RSPlayerSaveBeforeHide(UIViewController *vc) {
+    if (!NSThread.isMainThread) return;
+    [state(vc) saveNow:YES];
+}
 void RSPlayerHidden(UIViewController *vc) {
     RSPlaybackSession *s=state(vc);
-    [s save];[s releaseBackground];
+    [s saveNow:YES];[s releaseBackground];
     s.visible=NO;s.player=nil;s.clip=nil;
 }
 void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
@@ -816,6 +1277,68 @@ void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started) {
 static void onEnd(UIViewController *vc,SEL cmd,id clip,id context,id p) {
     ((void(*)(id,SEL,id,id,id))finishedIMP)(vc,cmd,clip,context,p);
     if (NSThread.isMainThread) [state(vc) advance:p];
+}
+static void onManualPause(UIViewController *vc,SEL cmd,id video,double timestamp,id analytics,id p) {
+    if (manualPauseIMP) ((void(*)(id,SEL,id,double,id,id))manualPauseIMP)(vc,cmd,video,timestamp,analytics,p);
+    if (!NSThread.isMainThread) return;
+    RSPlaybackSession *s=state(vc);
+    if (s && s.visible && s.player==p) [s saveNow:YES];
+    else if (p && RSOn(@"resume")) {
+        NSString *vid=keyFor(p);
+        double t=isfinite(timestamp)&&timestamp>=0?timestamp:number(p,"currentVideoTime");
+        if (vid.length && isfinite(t) && t>=0) {
+            extractMeta(nil,nil,obj(p,"currentVideoPlaybackItem"),vid);
+            NSDictionary *meta=cachedMeta(vid);
+            NSArray<NSURL *> *urls=RKExtractReelURLs(p);
+            if (t>=1) updateHistoryEntry(vid,t,urls,meta[@"caption"],meta[@"author"]);
+            captureThumbForPlayback(vid,p,t,YES,urls);
+        }
+    }
+}
+static void onShortsModelData(id data,id objID) {
+    if (!data || !RKMatch(data,"matchVideo:richMedia:ad:midCard:adsMidCard:inlineSurvey:qp:loading:endOfFeedCard:error:",
+                          "v96@0:8@?16@?24@?32@?40@?48@?56@?64@?72@?80@?88")) return;
+    void (^noopObj)(id)=^(id unused){};
+    void (^noopVoid)(void)=^{};
+    void (^onVideo)(id)=^(id story){ extractMeta(story,nil,nil,numericID(objID)); };
+    ((void(*)(id,SEL,id,id,id,id,id,id,id,id,id,id))objc_msgSend)(
+        data,sel_registerName("matchVideo:richMedia:ad:midCard:adsMidCard:inlineSurvey:qp:loading:endOfFeedCard:error:"),
+        onVideo,noopObj,noopObj,noopObj,noopObj,noopObj,noopObj,noopVoid,noopVoid,noopObj);
+}
+typedef __attribute__((ns_returns_retained)) id (*RSShortsModelInitFn)(__attribute__((ns_consumed)) id,SEL,id,NSInteger,id,NSUInteger,id,id);
+static __attribute__((ns_returns_retained)) id onShortsModelInit(__attribute__((ns_consumed)) id self,SEL cmd,id data,NSInteger pos,id compID,NSUInteger csrSrc,id csrSignals,id objID) {
+    if (!shortsModelInitIMP) return nil;
+    id model=((RSShortsModelInitFn)shortsModelInitIMP)(self,cmd,data,pos,compID,csrSrc,csrSignals,objID);
+    onShortsModelData(data,objID);
+    return model;
+}
+static void onCompStart(id ctrl,SEL cmd,id video,NSInteger pos,id analytics,id p) {
+    if (compStartIMP) ((void(*)(id,SEL,id,NSInteger,id,id))compStartIMP)(ctrl,cmd,video,pos,analytics,p);
+    id comp=obj(ctrl,"component");
+    if (comp) extractMeta(obj(comp,"storyFragment"),obj(comp,"fragment"),obj(p,"currentVideoPlaybackItem"),nil);
+}
+static void onCompPause(id ctrl,SEL cmd,id p) {
+    if (compPauseIMP) ((void(*)(id,SEL,id))compPauseIMP)(ctrl,cmd,p);
+    if (!NSThread.isMainThread || !p || !RSOn(@"resume")) return;
+    id comp=obj(ctrl,"component");
+    id item=obj(p,"currentVideoPlaybackItem");
+    if (comp) extractMeta(obj(comp,"storyFragment"),obj(comp,"fragment"),item,nil);
+    NSString *vid=keyFor(p);
+    if (!vid.length) return;
+    double t=number(p,"currentVideoTime");
+    if (!isfinite(t) || t<0) return;
+    NSDictionary *meta=cachedMeta(vid);
+    NSArray<NSURL *> *urls=RKExtractReelURLs(p);
+    if (t>=1) updateHistoryEntry(vid,t,urls,meta[@"caption"],meta[@"author"]);
+    captureThumbForPlayback(vid,p,t,YES,urls);
+}
+static void onFeedStoryMount(id ctrl,SEL cmd) {
+    if (feedStoryMountIMP) ((void(*)(id,SEL))feedStoryMountIMP)(ctrl,cmd);
+    id comp=obj(ctrl,"component");
+    if (!comp) return;
+    NSString *mid=numericID(obj(comp,"mediaID"));
+    id unit=obj(comp,"feedUnit");
+    if (mid.length && unit) extractMeta(unit,nil,nil,mid);
 }
 static void onLoop(UIViewController *vc,SEL cmd,id key,NSInteger index,id p) {
     ((void(*)(id,SEL,id,NSInteger,id))loopIMP)(vc,cmd,key,index,p);
@@ -948,6 +1471,7 @@ static void onUnifiedForeground(UIViewController *vc,SEL cmd) {
     if (fgUnifiedIMP && !RSOn(@"keepReels")) ((void(*)(id,SEL))fgUnifiedIMP)(vc,cmd);
 }
 void RSInstallPlayback(void) {
+    ensureMetaAndThumbStores();
     sessions=NSHashTable.weakObjectsHashTable;
     if (RSOn(@"resume")) {
         NSDictionary *saved=[NSUserDefaults.standardUserDefaults dictionaryForKey:savedKey];
@@ -958,8 +1482,19 @@ void RSInstallPlayback(void) {
         "v40@0:8@16@24@32",(IMP)onEnd,&finishedIMP);
     RKReplace(player,"didBeginVideoOnLoopAutoplayWithVideoID:position:playbackController:",
         "v40@0:8@16q24@32",(IMP)onLoop,&loopIMP);
+    RKReplace(player,"didManuallyPauseVideo:videoTimestamp:analyticsContext:playbackController:",
+        "v48@0:8@16d24@32@40",(IMP)onManualPause,&manualPauseIMP);
     RKReplace(player,"_willEnterForeground","v16@0:8",(IMP)onUnifiedForeground,&fgUnifiedIMP);
+    RKReplace(objc_getClass("FBShortsViewerModel"),
+        "initWithData:position:componentIdentifier:csrSource:csrSignals:objectId:",
+        "@64@0:8@16q24@32Q40@48@56",(IMP)onShortsModelInit,&shortsModelInitIMP);
     Class shortsCtrl=objc_getClass("FBShortsViewerVideoPlayerComponentController");
+    RKReplace(shortsCtrl,"didStartPlaybackForVideo:position:analyticsContext:playbackController:",
+        "v48@0:8@16q24@32@40",(IMP)onCompStart,&compStartIMP);
+    RKReplace(shortsCtrl,"videoPlaybackControllerDidPausePlayback:",
+        "v24@0:8@16",(IMP)onCompPause,&compPauseIMP);
+    RKReplace(objc_getClass("FBVideoHomeFeedStoryComponentController"),
+        "didMount","v16@0:8",(IMP)onFeedStoryMount,&feedStoryMountIMP);
     RKReplace(shortsCtrl,"handleMultiTap:tapGesture:",
         "v32@0:8@16@24",(IMP)onMultiTap,&multiTapIMP);
     RKReplace(shortsCtrl,"_determineTapScreenEdgeDirection:isSponsored:isDoubleTap:",
