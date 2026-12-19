@@ -13,3 +13,12 @@ static inline bool rsNextPage(double y,double height,double maxY,double *next) {
     if (!isfinite(y) || !isfinite(height) || !isfinite(maxY) || height<120 || maxY-y<height*.65) return false;
     *next=fmin(y+height,maxY); return true;
 }
+static inline bool rsShouldCaptureThumb(bool hasThumb,bool isFirstFrameFallback,double savedAt,
+                                        double current,bool forcePause,double now,double lastAttempt) {
+    if (!isfinite(current) || current<0.0) return false;
+    if (forcePause) {
+        if (!hasThumb || isFirstFrameFallback) return true;
+        return !isfinite(savedAt) || fabs(current-savedAt)>=0.8;
+    }
+    return !hasThumb && current>=1.0 && (!isfinite(lastAttempt) || now-lastAttempt>=4.0);
+}
