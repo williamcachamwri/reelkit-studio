@@ -182,6 +182,10 @@ void RSOpenReel(NSString *videoID, double seconds) {
         RSNotice(@"Facebook không mở được Reel này.");
     }
 }
+static void openHistoryReel(NSString *videoID, double seconds) {
+    RKMarkHistoryLaunch(videoID);
+    RSOpenReel(videoID,seconds);
+}
 void RSOpenLast(void) {
     if (!RSOn(@"resume")) {RSNotice(@"Hãy bật Ghi nhớ Reel trước.");return;}
     NSDictionary *entry=previousLaunch ?: [NSUserDefaults.standardUserDefaults dictionaryForKey:savedKey];
@@ -253,7 +257,7 @@ void RSOpenLast(void) {
     NSDictionary *entry=self.items[ip.row];
     NSString *vid=entry[@"id"];
     double seconds=[entry[@"seconds"] doubleValue];
-    [self dismissViewControllerAnimated:YES completion:^{ RSOpenReel(vid,seconds); }];
+    [self dismissViewControllerAnimated:YES completion:^{ openHistoryReel(vid,seconds); }];
 }
 - (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)ip {
     if (style!=UITableViewCellEditingStyleDelete) return;
