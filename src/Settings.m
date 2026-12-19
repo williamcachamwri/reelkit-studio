@@ -137,7 +137,7 @@ void RSNotice(NSString *message) {
     // Each row: @[key, title, outlinedSymbol]
     self.sections=@[
         @[@"Trình phát video",
-          @"Tùy chỉnh tốc độ phát, tua video và phát lại nền trên Facebook 579.",@[
+          @"Tùy chỉnh tốc độ phát, tua video và phát lại nền trên Facebook.",@[
             @[@"speed",@"Tốc độ phát",@"gauge.with.dots.needle.33percent"],
             @[@"timer",@"Hẹn giờ dừng",@"moon.zzz"],
             @[@"auto",@"Tự chuyển Reel",@"arrow.down.to.line"],
