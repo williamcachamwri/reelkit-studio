@@ -2,7 +2,7 @@
 // Only dedicated auto-refresh triggers and cache invalidation are modified.
 // Manual pull-to-refresh, initial loads, and pagination remain untouched.
 static IMP origExitSwitch,origChangeSwitch,origSwipe,origExit,origVddFg,origBgFg,origExitFg,origAutoRefresh;
-static IMP origBgDidBg,origExitDidBg,origChainBg,origChainFg,origRefreshCoord,origCacheInvalid;
+static IMP origBgDidBg,origBgActive,origExitDidBg,origChainBg,origChainFg,origRefreshCoord,origCacheInvalid;
 static void ignoreSwitch(id self,SEL cmd,id old,id next,NSInteger type,BOOL internal) {
     if (RSOn(@"keepReels")) return;
     IMP o=object_getClass(self)==objc_getClass("_TtC25FBVideoHomeTabDataRefresh32FBVideoHomeTabExitRefreshTrigger")?origExitSwitch:origChangeSwitch;
@@ -24,6 +24,10 @@ static void ignoreEvent(id self,SEL cmd) {
           c==objc_getClass("_TtC25FBVideoHomeTabDataRefresh32FBVideoHomeTabExitRefreshTrigger")?origExitFg:
           c==objc_getClass("FBVideoHomeChainingRefresherVideoTracker")?origChainFg:NULL;
     if (o) ((void(*)(id,SEL))o)(self,cmd);
+}
+static void ignoreBgActive(id self,SEL cmd) {
+    if (RSOn(@"keepReels")) return;
+    if (origBgActive) ((void(*)(id,SEL))origBgActive)(self,cmd);
 }
 static void ignoreBackground(id self,SEL cmd) {
     if (RSOn(@"keepReels")) return;
@@ -77,6 +81,7 @@ void RKInstallRefresh(void) {
     RKReplace(vdd,"didExitReelsWithExitMethod:renderLocation:position:","v40@0:8@16@24q32",(IMP)ignoreExit,&origExit);
     RKReplace(vdd,"willEnterForeground","v16@0:8",(IMP)ignoreEvent,&origVddFg);
     RKReplace(bg,"willEnterForeground","v16@0:8",(IMP)ignoreEvent,&origBgFg);
+    RKReplace(bg,"didBecomeActive","v16@0:8",(IMP)ignoreBgActive,&origBgActive);
     RKReplace(bg,"didEnterBackground","v16@0:8",(IMP)ignoreBackground,&origBgDidBg);
     RKReplace(exit,"willEnterForeground","v16@0:8",(IMP)ignoreEvent,&origExitFg);
     RKReplace(exit,"didEnterBackground","v16@0:8",(IMP)ignoreBackground,&origExitDidBg);
