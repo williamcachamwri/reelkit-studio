@@ -407,6 +407,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RSInstallDownloads();
         RSInstallLinks();
         RSInstallSettings();
+        RSInstallQuicksnap();
         RKReplace(player,"viewDidAppear:","v20@0:8B16",(IMP)didAppear,&appear);
         RKReplace(player,"viewWillDisappear:","v20@0:8B16",(IMP)willDisappear,&willDisappearIMP);
         RKReplace(player,"viewDidDisappear:","v20@0:8B16",(IMP)didDisappear,&disappear);
