@@ -18,6 +18,7 @@ static UIImage *pendingImage;
 static CVPixelBufferRef pendingBuffer;
 static double pendingExpires;
 static double pendingConsumedUntil;
+static uint64_t pendingGeneration;
 
 static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout;
 static IMP oldCreationAppear, oldCreationLayout;
@@ -63,18 +64,27 @@ static CVPixelBufferRef copyActivePendingBuffer(BOOL markConsumed) {
     return pb;
 }
 
-static void armPendingMedia(UIImage *image, CVPixelBufferRef buffer) {
+static uint64_t armPendingMedia(UIImage *image, CVPixelBufferRef buffer) {
     os_unfair_lock_lock(&pendingLock);
     pendingImage = image;
     if (pendingBuffer) CFRelease(pendingBuffer);
     pendingBuffer = buffer ? (CVPixelBufferRef)CFRetain(buffer) : NULL;
     pendingExpires = image ? (clockNow() + 12.0) : 0;
     pendingConsumedUntil = 0;
+    uint64_t gen = ++pendingGeneration;
     os_unfair_lock_unlock(&pendingLock);
+    return gen;
+}
+
+static BOOL isPendingUnconsumed(uint64_t gen) {
+    os_unfair_lock_lock(&pendingLock);
+    BOOL waiting = (pendingGeneration == gen && pendingImage != nil && pendingConsumedUntil <= 0);
+    os_unfair_lock_unlock(&pendingLock);
+    return waiting;
 }
 
 static void clearPendingMedia(void) {
-    armPendingMedia(nil, NULL);
+    (void)armPendingMedia(nil, NULL);
 }
 
 static UIImage *normalizeImage(UIImage *source) {
@@ -191,25 +201,6 @@ static int resolveTargetSize(UIViewController *creationVC) {
     return RSQuicksnapTargetSize(serverSize);
 }
 
-static void injectLastPixelBuffer(UIViewController *vc, CVPixelBufferRef pb) {
-    if (!vc || !pb) return;
-    Class cls = object_getClass(vc);
-    Ivar iv = class_getInstanceVariable(cls, "lastPixelBuffer");
-    if (!iv) return;
-    ptrdiff_t off = ivar_getOffset(iv);
-    if (off < 8 || off > 0x400 || (off % sizeof(void *)) != 0) return;
-    // Confirm the slot is 8 bytes wide on this build before writing.
-    Ivar nextA = class_getInstanceVariable(cls, "lastPixelBufferDevicePosition");
-    Ivar nextB = class_getInstanceVariable(cls, "isCameraReady");
-    ptrdiff_t nextOff = nextA ? ivar_getOffset(nextA) : (nextB ? ivar_getOffset(nextB) : 0);
-    if (nextOff != off + (ptrdiff_t)sizeof(void *)) return;
-    void **slot = (void **)((uint8_t *)(__bridge void *)vc + off);
-    void *old = *slot;
-    if (old && CFGetTypeID((CFTypeRef)old) == CVPixelBufferGetTypeID())
-        CFRelease((CFTypeRef)old);
-    *slot = (void *)CFRetain(pb);
-}
-
 static void disableSecureFieldsInView(UIView *view, int depth) {
     if (!view || depth > 4) return;
     if ([view isKindOfClass:UITextField.class]) {
@@ -257,6 +248,7 @@ static void qsOpticTakePhoto(id self, SEL cmd, void (^completion)(id result, NSE
             activePendingImage(YES);
             completion(result, nil);
         } else {
+            RSNotice(@"Camera chưa sẵn sàng để gửi ảnh từ thư viện.");
             completion(nil, error);
         }
     };
@@ -272,6 +264,7 @@ static void qsWrapperTakePhoto(id self, SEL cmd, void (^completion)(id result, N
             activePendingImage(YES);
             completion(result, nil);
         } else {
+            RSNotice(@"Camera chưa sẵn sàng để gửi ảnh từ thư viện.");
             completion(nil, error);
         }
     };
@@ -404,8 +397,8 @@ static id qsSampleBufferImage(id self, SEL cmd) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (self.frameSide > 0) return;
     CGSize bounds = self.view.bounds.size;
+    if (self.frameSide > 0 || bounds.width < 100.0 || bounds.height < 220.0) return;
     CGFloat side = floor(MIN(bounds.width - 36.0, bounds.height - 220.0));
     side = MAX(180.0, side);
     self.frameSide = side;
@@ -507,12 +500,17 @@ static id qsSampleBufferImage(id self, SEL cmd) {
                         RSNotice(@"Không tạo được bộ đệm ảnh Quicksnap.");
                         return;
                     }
-                    armPendingMedia(cropped, pb);
-                    injectLastPixelBuffer(host, pb);
+                    uint64_t gen = armPendingMedia(cropped, pb);
                     CFRelease(pb);
                     if (RKMatch(host, "handleUpdatedLayoutCaptureButtonTap", "v16@0:8")) {
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                             ((void(*)(id, SEL))objc_msgSend)(host, sel_registerName("handleUpdatedLayoutCaptureButtonTap"));
+                        });
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                            if (isPendingUnconsumed(gen)) {
+                                clearPendingMedia();
+                                RSNotice(@"Chưa chèn được ảnh (Quicksnap có thể đang dùng nhánh camera khác hoặc chưa sẵn sàng).");
+                            }
                         });
                     } else {
                         clearPendingMedia();
@@ -555,7 +553,7 @@ static void syncGalleryButton(UIViewController *vc) {
     UILayoutGuide *safe = view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [btn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [btn.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-36],
+        [btn.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-118],
         [btn.widthAnchor constraintEqualToConstant:42],
         [btn.heightAnchor constraintEqualToConstant:42]]];
     objc_setAssociatedObject(vc, &qsButtonKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
