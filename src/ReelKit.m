@@ -10,7 +10,7 @@ void RKMiniAppear(UIViewController *vc);
 void RKMiniWillDisappear(UIViewController *vc);
 void RKMiniDisappear(UIViewController *vc);
 static NSString *const preferences=@"ReelKit579.filters";
-static char buttonKey,clearButtonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
+static char buttonKey,clearButtonKey,danmakuButtonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
 static IMP appear,willDisappearIMP,disappear;
 static IMP oldPiPInitLayer,oldPiPInitSource,oldSetAutoStart;
 static IMP oldClearCandidate,oldSetCandidate,oldSetCandidateOwner;
@@ -318,13 +318,20 @@ BOOL RKFallbackPiPIsActive(void) {
         [weakSelf reloadMenu];
     }];
     minimal.state=RSOn(@"cleanReels")?UIMenuElementStateOn:UIMenuElementStateOff;
+    UIAction *danmaku=[UIAction actionWithTitle:@"Đạn mạc (Danmaku)" image:[UIImage systemImageNamed:RSOn(@"danmaku")?@"text.bubble.fill":@"text.bubble"] identifier:nil handler:^(UIAction *action){
+        BOOL next=!RSOn(@"danmaku");
+        RSSet(@"danmaku",@(next));
+        if (next) RSDanmakuTriggerFetchForCurrent();
+        [weakSelf reloadMenu];
+    }];
+    danmaku.state=RSOn(@"danmaku")?UIMenuElementStateOn:UIMenuElementStateOff;
     UIAction *settings=[UIAction actionWithTitle:@"Cài đặt ReelKit…" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(UIAction *action){
         RSPresent(weakSelf.window.rootViewController);
     }];
     UIAction *split=[UIAction actionWithTitle:@"Chia đôi Home & Reels" image:[UIImage systemImageNamed:@"rectangle.split.1x2"] identifier:nil handler:^(UIAction *action){
         RSPresentSplit();
     }];
-    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,split,minimal,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
+    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,split,minimal,danmaku,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
 }
 - (void)startFallbackPiP:(UIWindow *)window {
     NSString *clip=nil; NSArray<NSURL *> *urls=nil; double pos=0; id fb=nil; UIWindow *w=nil;
@@ -393,6 +400,7 @@ BOOL RKFallbackPiPIsActive(void) {
 + (void)downloadReel:(UIButton *)sender;
 + (void)openSplit:(UIButton *)sender;
 + (void)toggleMinimal:(UIButton *)sender;
++ (void)toggleDanmaku:(UIButton *)sender;
 @end
 @implementation RS579OverlayActions
 + (UIViewController *)ownerOf:(UIView *)view {
@@ -418,12 +426,27 @@ BOOL RKFallbackPiPIsActive(void) {
     RSSet(@"cleanReels",@(next));
     notifyUser(sender.superview,next?@"Đã bật chế độ lược giản.":@"Đã tắt chế độ lược giản.");
 }
++ (void)toggleDanmaku:(UIButton *)sender {
+    BOOL next=!RSOn(@"danmaku");
+    RSSet(@"danmaku",@(next));
+    if (next) {
+        RSDanmakuTriggerFetchForCurrent();
+        NSUInteger count=RSDanmakuCountForCurrent();
+        notifyUser(sender.superview,count>0
+            ?[NSString stringWithFormat:@"Đã bật đạn mạc (%lu bình luận).", (unsigned long)count]
+            :@"Đã bật đạn mạc. Mở mục bình luận của Reel nếu chưa thấy chữ bay.");
+    } else {
+        notifyUser(sender.superview,@"Đã tắt đạn mạc.");
+    }
+}
 @end
 static void applyOverlayStyle(UIViewController *vc) {
     if (!vc) return;
     BOOL clean=RSOn(@"cleanReels");
+    BOOL dm=RSOn(@"danmaku");
     RK579Button *pip=objc_getAssociatedObject(vc,&buttonKey);
     UIButton *clear=objc_getAssociatedObject(vc,&clearButtonKey);
+    UIButton *dmBtn=objc_getAssociatedObject(vc,&danmakuButtonKey);
     UIButton *dl=objc_getAssociatedObject(vc,&dlButtonKey);
     UIButton *cfg=objc_getAssociatedObject(vc,&cfgButtonKey);
     UIButton *sp=objc_getAssociatedObject(vc,&splitButtonKey);
@@ -435,6 +458,11 @@ static void applyOverlayStyle(UIViewController *vc) {
         [clear setImage:[UIImage systemImageNamed:clean?@"eye.slash.fill":@"eye"] forState:UIControlStateNormal];
         clear.alpha=clean?0.48:1.0;
         clear.accessibilityValue=clean?@"Đang bật":@"Đang tắt";
+    }
+    if (dmBtn) {
+        [dmBtn setImage:[UIImage systemImageNamed:dm?@"text.bubble.fill":@"text.bubble"] forState:UIControlStateNormal];
+        dmBtn.alpha=clean?(dm?0.48:0.30):1.0;
+        dmBtn.accessibilityValue=dm?@"Đang bật":@"Đang tắt";
     }
     if (dl) dl.hidden=clean;
     if (cfg) cfg.hidden=clean;
@@ -461,6 +489,7 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
     if (!RKIsHistoryMiniPinnedFor(vc)) {
         RSPlayerShown(vc);
         RSAppear(vc);
+        RSDanmakuAttach(vc);
     }
     UIView *view=vc.viewIfLoaded;
     if (!view || objc_getAssociatedObject(vc,&buttonKey)) {
@@ -495,7 +524,13 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
         [clear.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
         [clear.topAnchor constraintEqualToAnchor:button.bottomAnchor constant:10]]];
     objc_setAssociatedObject(vc,&clearButtonKey,clear,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIView *anchor=clear;
+    UIButton *dm=overlayButton(@"text.bubble",@"Bật hoặc tắt đạn mạc",@selector(toggleDanmaku:));
+    [view addSubview:dm];
+    [NSLayoutConstraint activateConstraints:@[
+        [dm.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [dm.topAnchor constraintEqualToAnchor:clear.bottomAnchor constant:10]]];
+    objc_setAssociatedObject(vc,&danmakuButtonKey,dm,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *anchor=dm;
     if (RSOn(@"downloads")) {
         UIButton *dl=overlayButton(@"arrow.down.to.line",@"Tải video",@selector(downloadReel:));
         [view addSubview:dl];
@@ -529,15 +564,18 @@ static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
 static void didDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerHidden(vc);
     RSDisappear(vc);
+    RSDanmakuDetach(vc);
     RKMiniDisappear(vc);
     [trackedOverlays removeObject:vc];
     [objc_getAssociatedObject(vc,&buttonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&clearButtonKey) removeFromSuperview];
+    [objc_getAssociatedObject(vc,&danmakuButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&dlButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&cfgButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&splitButtonKey) removeFromSuperview];
     objc_setAssociatedObject(vc,&buttonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&clearButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(vc,&danmakuButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&dlButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&cfgButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&splitButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -575,7 +613,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RKReplace(pipMgr,"setPiPCandidatePlayer:eligible:ownerSession:reason:","v44@0:8@16B24@28@36",(IMP)onSetCandidateOwner,&oldSetCandidateOwner);
         [NSNotificationCenter.defaultCenter addObserverForName:RSChanged object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *n){
-            if ([n.object isEqual:@"cleanReels"] && trackedOverlays) {
+            if (([n.object isEqual:@"cleanReels"] || [n.object isEqual:@"danmaku"]) && trackedOverlays) {
                 for (UIViewController *vc in trackedOverlays.allObjects) applyOverlayStyle(vc);
             }
         }];
@@ -596,6 +634,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RSInstallSettings();
         RSInstallQuicksnap();
         RSInstallSplit();
+        RSInstallDanmaku();
         RKReplace(player,"viewDidAppear:","v20@0:8B16",(IMP)didAppear,&appear);
         RKReplace(player,"viewWillDisappear:","v20@0:8B16",(IMP)willDisappear,&willDisappearIMP);
         RKReplace(player,"viewDidDisappear:","v20@0:8B16",(IMP)didDisappear,&disappear);
