@@ -17,6 +17,8 @@ UIViewController *RSHistoryController(void);
 BOOL RKFallbackPiPIsActive(void);
 BOOL RKCurrentReelInfo(NSString **clipOut, NSArray<NSURL *> **urlsOut, double *posOut, id *playbackOut, UIWindow **windowOut);
 void RKMarkHistoryLaunch(NSString *videoID);
+void RKMiniWillDisappear(UIViewController *vc);
+BOOL RKIsHistoryMiniPinnedFor(UIViewController *vc);
 void RSInstallFeed(void);
 BOOL RSFilterModel(id model);
 UIViewController *RSTabsController(void);
