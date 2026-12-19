@@ -138,6 +138,7 @@ static void didMount(id obj,SEL cmd) {
     ((void(*)(id,SEL))original)(obj,cmd);
     if (!NSThread.isMainThread) return;
     [mounted addObject:obj];
+    RSDanmakuCaptureComponent(objectValue(obj,"component"));
     if (RSOn(@"cleanReels") || objc_getAssociatedObject(obj,&clearOwned)) {
         __weak id weak=obj;
         dispatch_async(dispatch_get_main_queue(),^{ syncClear(weak); });
