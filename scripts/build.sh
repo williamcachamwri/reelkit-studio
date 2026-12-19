@@ -15,7 +15,7 @@ done
     build/Settings.o build/Mini.o build/Refresh.o build/Quicksnap.o build/Split.o build/ReelKit.o \
     -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework UIKit \
     -framework Foundation -framework CoreGraphics -framework QuartzCore -framework AVKit \
-    -framework PhotosUI \
+    -framework PhotosUI -framework CoreImage \
     -install_name @rpath/ReelKit.dylib -o build/ReelKit.dylib
 codesign --force --sign - --timestamp=none build/ReelKit.dylib
 codesign --verify --strict build/ReelKit.dylib
