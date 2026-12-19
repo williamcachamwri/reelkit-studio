@@ -9,5 +9,14 @@ int main(void){
     assert(rsNextPage(-10,760,1200,&y) && y==750);
     assert(!rsNextPage(750,760,1200,&y));
     assert(!rsNextPage(750,NAN,1200,&y));
-    puts("PASS speed, ID/position checks, loop detection and scroll bounds");
+    assert(!rsShouldCaptureThumb(false,false,NAN,0.4,false,10,NAN));
+    assert(rsShouldCaptureThumb(false,false,NAN,1.5,false,10,NAN));
+    assert(!rsShouldCaptureThumb(false,false,NAN,2.0,false,12,10));
+    assert(rsShouldCaptureThumb(false,false,NAN,2.0,false,14.1,10));
+    assert(!rsShouldCaptureThumb(true,false,2.0,5.0,false,20,10));
+    assert(rsShouldCaptureThumb(true,true,0.0,3.0,true,20,10));
+    assert(!rsShouldCaptureThumb(true,false,4.0,4.5,true,20,10));
+    assert(rsShouldCaptureThumb(true,false,4.0,5.0,true,20,10));
+    assert(!rsShouldCaptureThumb(false,false,NAN,NAN,true,20,10));
+    puts("PASS speed, ID/position checks, loop detection, scroll bounds and thumb throttling");
 }
