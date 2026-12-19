@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(dir=dest.parent) as folder, zipfile.ZipFile(sou
         check(out.testzip() is None,'bad CRC')
         check(out.read(root+'Frameworks/ReelKit.dylib')==library.read_bytes(),'library mismatch')
         check(out.read(root+'Facebook')==main.read_bytes(),'main mismatch')
-        originals={i.filename:i.CRC for i in z.infolist() if not i.is_dir()}
+        originals={i.filename:i.CRC for i in z.infolist() if not i.is_dir() and i.filename.startswith('Payload/')}
         changes=[p for p,crc in originals.items() if out.getinfo(p).CRC!=crc]
         check(set(changes)=={root+'Facebook',root+'_CodeSignature/CodeResources'},changes)
         check({i.filename for i in out.infolist() if not i.is_dir()}-originals.keys()=={root+'Frameworks/ReelKit.dylib'},'extra files')
