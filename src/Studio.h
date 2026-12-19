@@ -7,6 +7,7 @@ double RSNumber(NSString *key);
 void RSNotice(NSString *message);
 void RSInstallPlayback(void);
 void RSPlayerShown(UIViewController *vc);
+void RSPlayerSaveBeforeHide(UIViewController *vc);
 void RSPlayerHidden(UIViewController *vc);
 void RSPlayback(UIViewController *vc,id p,NSString *videoID,BOOL started);
 void RSSleepReset(void);
