@@ -440,6 +440,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     }
 }
 - (void)show {
+    if (RSSplitIsActive()) return;
     UIWindow *w=self.window ?: activeKeyWindow();
     if (!self.away || self.tile || !w || w.windowScene.activationState!=UISceneActivationStateForegroundActive) return;
     self.window=w;
@@ -730,6 +731,7 @@ BOOL RKIsHistoryMiniPinnedFor(UIViewController *vc) {
 }
 static RKMiniSession *ownerSession(UIViewController *vc);
 void RKMiniWillDisappear(UIViewController *vc) {
+    if (RSSplitIsActive()) return;
     RKMiniSession *s=ownerSession(vc);
     if (!s || vc.presentedViewController || !RSOn(@"mini") || hasPiP()) return;
     if (!isHistoryOwned(vc,s)) return;
@@ -766,6 +768,7 @@ void RKMiniWillDisappear(UIViewController *vc) {
     }
 }
 void RKMiniAppear(UIViewController *vc) {
+    if (RSSplitIsActive()) return;
     UIWindow *w=vc.viewIfLoaded.window ?: activeKeyWindow();
     RKMiniSession *s=session(w,YES);
     if (!s) return;
@@ -801,6 +804,7 @@ static RKMiniSession *ownerSession(UIViewController *vc) {
     return s.owner==vc?s:nil;
 }
 void RKMiniDisappear(UIViewController *vc) {
+    if (RSSplitIsActive()) return;
     RKMiniSession *s=ownerSession(vc);
     if (!s) return;
     s.visible=NO;
