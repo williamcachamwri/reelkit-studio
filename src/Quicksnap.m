@@ -22,14 +22,12 @@ static double pendingExpires;
 static double pendingConsumedUntil;
 static uint64_t pendingGeneration;
 
-static _Thread_local BOOL inQSProtectedSetup;
 static NSHashTable<UIViewController *> *activeQSViewers;
 static NSMapTable<Class, NSValue *> *viewerAppearMap, *viewerDisappearMap;
 
-static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout, oldProtectedSetCanvas;
-static IMP oldProtectedInitMB, oldProtectedInitFull;
+static IMP oldProtectEnabled, oldProtectForced, oldIsProtected, oldProtectedLayout;
+static IMP oldProtectedInitFull;
 static IMP oldEduInitMedia, oldEduInitFrame;
-static IMP oldTFSetSecure;
 static IMP oldNCPost, oldNCPostNote;
 static IMP oldCreationAppear, oldCreationLayout;
 static IMP oldOpticTakePhoto, oldWrapperTakePhoto;
@@ -246,45 +244,12 @@ static void unblockViewTree(UIView *view, int depth) {
     for (UIView *sub in view.subviews) unblockViewTree(sub, depth + 1);
 }
 
+// Never reparent canvasView or block UITextField.setSecureTextEntry: during init;
+// ripping canvasView out breaks Facebook's Auto Layout constraints and collapses
+// Quicksnap controls onto the top-left over Messenger Inbox.
 static void unblockProtectedView(UIView *self) {
     if (!self || !RSOn(@"qsAllowScreenshot")) return;
-    BOOL prior = inQSProtectedSetup;
-    inQSProtectedSetup = YES;
-    @try {
-        if (RKMatch(self, "canvasView", "@16@0:8")) {
-            UIView *canvas = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("canvasView"));
-            if ([canvas isKindOfClass:UIView.class]) {
-                if (canvas.superview && canvas.superview != self) {
-                    [canvas removeFromSuperview];
-                    [self addSubview:canvas];
-                    canvas.frame = self.bounds;
-                    canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                }
-                clearLayerCaptureMask(canvas.layer, 0);
-            }
-        }
-        Ivar tfIvar = class_getInstanceVariable(object_getClass(self), "secureTextField");
-        if (tfIvar) {
-            ptrdiff_t off = ivar_getOffset(tfIvar);
-            if (off >= 8 && off <= 0x100 && (off % sizeof(void *)) == 0) {
-                void *raw = *(void **)((uint8_t *)(__bridge void *)self + off);
-                id candidate = (__bridge id)raw;
-                if ([candidate isKindOfClass:UITextField.class]) {
-                    UITextField *tf = (UITextField *)candidate;
-                    if (tf.isSecureTextEntry) tf.secureTextEntry = NO;
-                    clearLayerCaptureMask(tf.layer, 0);
-                }
-            }
-        }
-        unblockViewTree(self, 0);
-    } @finally {
-        inQSProtectedSetup = prior;
-    }
-}
-
-static void qsTFSetSecure(UITextField *self, SEL cmd, BOOL secure) {
-    if (inQSProtectedSetup && RSOn(@"qsAllowScreenshot")) secure = NO;
-    if (oldTFSetSecure) ((void(*)(id, SEL, BOOL))oldTFSetSecure)(self, cmd, secure);
+    unblockViewTree(self, 0);
 }
 
 static BOOL shouldSuppressQSNotification(NSNotificationName name) {
@@ -318,38 +283,13 @@ typedef __attribute__((ns_returns_retained)) id (*QSInit1Fn)(__attribute__((ns_c
 typedef __attribute__((ns_returns_retained)) id (*QSInit3Fn)(__attribute__((ns_consumed)) id, SEL, id, BOOL, id);
 typedef __attribute__((ns_returns_retained)) id (*QSInitFrameFn)(__attribute__((ns_consumed)) id, SEL, CGRect);
 
-static __attribute__((ns_returns_retained)) id qsProtectedInitMB(__attribute__((ns_consumed)) id self, SEL cmd, id mailbox) {
-    BOOL prior = inQSProtectedSetup;
-    inQSProtectedSetup = YES;
-    id out = nil;
-    @try { out = ((QSInit1Fn)oldProtectedInitMB)(self, cmd, mailbox); }
-    @finally { inQSProtectedSetup = prior; }
-    if ([out isKindOfClass:UIView.class]) unblockProtectedView((UIView *)out);
-    return out;
-}
 static __attribute__((ns_returns_retained)) id qsProtectedInitFull(
     __attribute__((ns_consumed)) id self, SEL cmd, id mailbox, BOOL includeEdu, id mediaManager) {
-    BOOL prior = inQSProtectedSetup;
-    inQSProtectedSetup = YES;
     if (RSOn(@"qsAllowScreenshot")) includeEdu = NO;
-    id out = nil;
-    @try { out = ((QSInit3Fn)oldProtectedInitFull)(self, cmd, mailbox, includeEdu, mediaManager); }
-    @finally { inQSProtectedSetup = prior; }
-    if ([out isKindOfClass:UIView.class]) unblockProtectedView((UIView *)out);
-    return out;
-}
-static void qsProtectedSetCanvas(UIView *self, SEL cmd, UIView *canvas) {
-    BOOL prior = inQSProtectedSetup;
-    inQSProtectedSetup = YES;
-    @try { if (oldProtectedSetCanvas) ((void(*)(id, SEL, id))oldProtectedSetCanvas)(self, cmd, canvas); }
-    @finally { inQSProtectedSetup = prior; }
-    unblockProtectedView(self);
+    return ((QSInit3Fn)oldProtectedInitFull)(self, cmd, mailbox, includeEdu, mediaManager);
 }
 static void qsProtectedLayout(UIView *self, SEL cmd) {
-    BOOL prior = inQSProtectedSetup;
-    inQSProtectedSetup = YES;
-    @try { if (oldProtectedLayout) ((void(*)(id, SEL))oldProtectedLayout)(self, cmd); }
-    @finally { inQSProtectedSetup = prior; }
+    if (oldProtectedLayout) ((void(*)(id, SEL))oldProtectedLayout)(self, cmd);
     unblockProtectedView(self);
 }
 
@@ -775,6 +715,9 @@ static void syncGalleryButton(UIViewController *vc) {
         [view bringSubviewToFront:existing];
         return;
     }
+    if (RKMatch(vc, "isPreinitializing", "B16@0:8") &&
+        ((BOOL(*)(id, SEL))objc_msgSend)(vc, sel_registerName("isPreinitializing"))) return;
+    if (!view.window || view.bounds.size.height < 260.0 || view.bounds.size.width < 200.0) return;
     RSQuicksnapPickerBridge *bridge = [RSQuicksnapPickerBridge new];
     bridge.creationVC = vc;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -789,9 +732,12 @@ static void syncGalleryButton(UIViewController *vc) {
     [btn addTarget:bridge action:@selector(openPicker:) forControlEvents:UIControlEventTouchUpInside];
     [view addSubview:btn];
     UILayoutGuide *safe = view.safeAreaLayoutGuide;
+    NSLayoutConstraint *bottomPref = [btn.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-118];
+    bottomPref.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [btn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [btn.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-118],
+        bottomPref,
+        [btn.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:12],
         [btn.widthAnchor constraintEqualToConstant:42],
         [btn.heightAnchor constraintEqualToConstant:42]]];
     objc_setAssociatedObject(vc, &qsButtonKey, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -804,7 +750,8 @@ static void qsCreationAppear(UIViewController *vc, SEL cmd, BOOL animated) {
 static void qsCreationLayout(UIViewController *vc, SEL cmd) {
     if (oldCreationLayout) ((void(*)(id, SEL))oldCreationLayout)(vc, cmd);
     UIButton *btn = objc_getAssociatedObject(vc, &qsButtonKey);
-    if (btn && vc.viewIfLoaded) [vc.viewIfLoaded bringSubviewToFront:btn];
+    if (!btn) syncGalleryButton(vc);
+    else if (vc.viewIfLoaded) [vc.viewIfLoaded bringSubviewToFront:btn];
 }
 
 static void installQuicksnapHooksIfNeeded(void) {
@@ -823,10 +770,8 @@ static void installQuicksnapHooksIfNeeded(void) {
         (IMP)qsProtectForced, &oldProtectForced);
 
     Class protectedView = objc_getClass("_TtC35MSGQuicksnapScreenCaptureProtection38MSGQuicksnapScreenCaptureProtectedView");
-    RKReplace(protectedView, "initWithMailbox:", "@24@0:8@16", (IMP)qsProtectedInitMB, &oldProtectedInitMB);
     RKReplace(protectedView, "initWithMailbox:includeEducationView:mediaManager:", "@36@0:8@16B24@28",
         (IMP)qsProtectedInitFull, &oldProtectedInitFull);
-    RKReplace(protectedView, "setCanvasView:", "v24@0:8@16", (IMP)qsProtectedSetCanvas, &oldProtectedSetCanvas);
     RKReplace(protectedView, "isProtectionActive", "B16@0:8", (IMP)qsIsProtected, &oldIsProtected);
     RKReplace(protectedView, "layoutSubviews", "v16@0:8", (IMP)qsProtectedLayout, &oldProtectedLayout);
 
@@ -905,8 +850,6 @@ void RSInstallQuicksnap(void) {
     if (!globalHooksInstalled) {
         globalHooksInstalled = YES;
         activeQSViewers = NSHashTable.weakObjectsHashTable;
-        RKReplace(UITextField.class, "setSecureTextEntry:", "v20@0:8B16",
-            (IMP)qsTFSetSecure, &oldTFSetSecure);
         RKReplace(NSNotificationCenter.class, "postNotificationName:object:userInfo:", "v40@0:8@16@24@32",
             (IMP)qsNCPost, &oldNCPost);
         RKReplace(NSNotificationCenter.class, "postNotification:", "v24@0:8@16",
