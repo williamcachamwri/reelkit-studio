@@ -197,6 +197,51 @@ void RSOpenLast(void) {
     RSOpenReel(key,[entry[@"seconds"] doubleValue]);
 }
 
+@interface RSHistoryRowCell : UITableViewCell
+@property(nonatomic,strong) UIImageView *iconView;
+@property(nonatomic,strong) UILabel *titleLabel;
+@property(nonatomic,strong) UILabel *subtitleLabel;
+@end
+@implementation RSHistoryRowCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)rid {
+    if ((self=[super initWithStyle:style reuseIdentifier:rid])) {
+        self.backgroundColor=RSFBSurface();
+        self.contentView.backgroundColor=RSFBSurface();
+        UIView *sel=[UIView new];
+        sel.backgroundColor=[RSFBDivider() colorWithAlphaComponent:.45];
+        self.selectedBackgroundView=sel;
+        _iconView=[UIImageView new];
+        _iconView.contentMode=UIViewContentModeScaleAspectFit;
+        _iconView.tintColor=RSFBText();
+        _iconView.translatesAutoresizingMaskIntoConstraints=NO;
+        _titleLabel=[UILabel new];
+        _titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        _titleLabel.textColor=RSFBText();
+        _titleLabel.translatesAutoresizingMaskIntoConstraints=NO;
+        _subtitleLabel=[UILabel new];
+        _subtitleLabel.font=[UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+        _subtitleLabel.textColor=RSFBSubtext();
+        _subtitleLabel.translatesAutoresizingMaskIntoConstraints=NO;
+        UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel,_subtitleLabel]];
+        stack.axis=UILayoutConstraintAxisVertical;
+        stack.spacing=2;
+        stack.translatesAutoresizingMaskIntoConstraints=NO;
+        [self.contentView addSubview:_iconView];
+        [self.contentView addSubview:stack];
+        [NSLayoutConstraint activateConstraints:@[
+            [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+            [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_iconView.widthAnchor constraintEqualToConstant:26],
+            [_iconView.heightAnchor constraintEqualToConstant:26],
+            [stack.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:14],
+            [stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
+            [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12],
+            [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12]]];
+    }
+    return self;
+}
+@end
+
 @interface RSHistoryViewController : UITableViewController
 @property(nonatomic,strong) NSMutableArray<NSDictionary *> *items;
 @end
@@ -204,11 +249,19 @@ void RSOpenLast(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title=@"Lịch sử Reels";
-    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"Xóa hết"
+    RSApplyFBTableStyle(self.tableView);
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+    UIBarButtonItem *clear=[[UIBarButtonItem alloc] initWithTitle:@"Xóa hết"
         style:UIBarButtonItemStylePlain target:self action:@selector(clearAll)];
+    clear.tintColor=RSFBText();
+    [clear setTitleTextAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:15 weight:UIFontWeightMedium]} forState:UIControlStateNormal];
+    self.navigationItem.rightBarButtonItem=clear;
 }
+- (void)goBack {[self.navigationController popViewControllerAnimated:YES];}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    RSApplyFBNavStyle(self,self,@selector(goBack));
+    self.tableView.backgroundColor=RSFBSurface();
     NSArray *saved=[NSUserDefaults.standardUserDefaults arrayForKey:historyKey];
     self.items=[NSMutableArray array];
     if ([saved isKindOfClass:NSArray.class]) {
@@ -228,14 +281,22 @@ void RSOpenLast(void) {
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 1; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section { return self.items.count; }
-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
-    if (!self.items.count) return RSOn(@"resume") ? @"Chưa có Reel nào được ghi lại. Hãy xem vài giây để lưu tự động." : @"Bật \"Nhớ vị trí Reel\" trong ReelKit để tự động ghi lịch sử.";
-    return @"Chạm để mở lại đúng thời điểm đã xem. Vuốt sang trái để xóa từng mục (tối đa 50 Reel gần nhất).";
+- (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)section {
+    NSString *sub=!self.items.count
+        ? (RSOn(@"resume") ? @"Chưa có Reel nào được ghi lại. Hãy xem vài giây để lưu tự động." : @"Bật \"Ghi nhớ vị trí Reel\" trong ReelKit để tự động ghi lịch sử.")
+        : @"Chạm để mở lại đúng thời điểm đã xem. Vuốt sang trái để xóa từng mục (tối đa 50 Reel gần nhất).";
+    return RSFBSectionHeader(@"Đã xem gần đây",sub,YES);
 }
+- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)section { return UITableViewAutomaticDimension; }
+- (CGFloat)tableView:(UITableView *)tv estimatedHeightForHeaderInSection:(NSInteger)section { return 72; }
+- (CGFloat)tableView:(UITableView *)tv heightForFooterInSection:(NSInteger)section { return CGFLOAT_MIN; }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *cell=[tv dequeueReusableCellWithIdentifier:@"RSHist"] ?:
-        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RSHist"];
+    RSHistoryRowCell *cell=[tv dequeueReusableCellWithIdentifier:@"RSHist"] ?:
+        [[RSHistoryRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RSHist"];
+    cell.backgroundColor=RSFBSurface();
+    cell.contentView.backgroundColor=RSFBSurface();
     NSDictionary *entry=self.items[ip.row];
     NSString *vid=entry[@"id"];
     int sec=MAX(0,(int)llround([entry[@"seconds"] doubleValue]));
@@ -243,13 +304,14 @@ void RSOpenLast(void) {
     double at=[entry[@"at"] doubleValue];
     NSString *whenText=at>0 ? [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:at]
         dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle] : @"";
-    UIListContentConfiguration *cfg=cell.defaultContentConfiguration;
-    cfg.image=[UIImage systemImageNamed:@"play.rectangle.fill"];
-    cfg.imageProperties.tintColor=UIColor.systemBlueColor;
-    cfg.text=[NSString stringWithFormat:@"Reel %@",vid];
-    cfg.secondaryText=whenText.length ? [NSString stringWithFormat:@"Đã xem đến %@  •  %@",timeText,whenText] : [NSString stringWithFormat:@"Đã xem đến %@",timeText];
-    cell.contentConfiguration=cfg;
-    cell.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+    cell.iconView.image=[UIImage systemImageNamed:@"play.rectangle" withConfiguration:cfg];
+    cell.iconView.tintColor=RSFBText();
+    cell.titleLabel.text=[NSString stringWithFormat:@"Reel %@",vid];
+    cell.titleLabel.textColor=RSFBText();
+    cell.subtitleLabel.text=whenText.length ? [NSString stringWithFormat:@"Đã xem đến %@  •  %@",timeText,whenText] : [NSString stringWithFormat:@"Đã xem đến %@",timeText];
+    cell.subtitleLabel.textColor=RSFBSubtext();
+    cell.accessoryType=UITableViewCellAccessoryNone;
     return cell;
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
@@ -267,7 +329,7 @@ void RSOpenLast(void) {
 }
 @end
 UIViewController *RSHistoryController(void) {
-    return [[RSHistoryViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    return [[RSHistoryViewController alloc] initWithStyle:UITableViewStyleGrouped];
 }
 void RSPlayerShown(UIViewController *vc) {
     if (!vc || !NSThread.isMainThread) return;
