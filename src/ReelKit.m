@@ -10,8 +10,13 @@ void RKMiniAppear(UIViewController *vc);
 void RKMiniWillDisappear(UIViewController *vc);
 void RKMiniDisappear(UIViewController *vc);
 static NSString *const preferences=@"ReelKit579.filters";
-static char buttonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
+static char buttonKey,clearButtonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
 static IMP appear,willDisappearIMP,disappear;
+static IMP oldPiPInitLayer,oldPiPInitSource,oldSetAutoStart;
+static IMP oldClearCandidate,oldSetCandidate,oldSetCandidateOwner;
+static NSHashTable<AVPictureInPictureController *> *trackedPiPs;
+static NSHashTable<UIViewController *> *trackedOverlays;
+static __weak id activeAutoPiPPlayer;
 static BOOL yesValue(id obj, SEL cmd) { return YES; }
 static BOOL noValue(id obj, SEL cmd) { return NO; }
 static BOOL renderFix(id obj,SEL cmd,id provider,id admin) { return YES; }
@@ -24,6 +29,99 @@ static id readObject(id obj,const char *name) {
 }
 static id manager(void) {
     return readObject(objc_getClass("_TtC23FBVideoPictureInPicture30FBVideoPictureInPictureManager"),"shared");
+}
+static void callBool(id target,const char *name,BOOL val) {
+    if (target && RKMatch(target,name,"v20@0:8B16"))
+        ((void(*)(id,SEL,BOOL))objc_msgSend)(target,sel_registerName(name),val);
+}
+static void forceAutoStartOnController(AVPictureInPictureController *pip) {
+    if (!pip || ![pip isKindOfClass:AVPictureInPictureController.class]) return;
+    if (!RSOn(@"autoPiP") || RSSplitIsActive() || !RSIsReelsVisible()) return;
+    if (@available(iOS 14.2, *)) {
+        if (oldSetAutoStart) {
+            ((void(*)(id,SEL,BOOL))oldSetAutoStart)(pip,sel_registerName("setCanStartPictureInPictureAutomaticallyFromInline:"),YES);
+        } else if ([pip respondsToSelector:@selector(setCanStartPictureInPictureAutomaticallyFromInline:)]) {
+            pip.canStartPictureInPictureAutomaticallyFromInline=YES;
+        }
+    }
+}
+static void registerPiPController(id pip) {
+    if (!pip || ![pip isKindOfClass:AVPictureInPictureController.class]) return;
+    if (!trackedPiPs) trackedPiPs=NSHashTable.weakObjectsHashTable;
+    [trackedPiPs addObject:(AVPictureInPictureController *)pip];
+    forceAutoStartOnController((AVPictureInPictureController *)pip);
+}
+typedef __attribute__((ns_returns_retained)) id (*RKPiPInitFn)(__attribute__((ns_consumed)) id,SEL,id);
+static __attribute__((ns_returns_retained)) id pipInitLayer(__attribute__((ns_consumed)) id self,SEL cmd,id layer) {
+    id out=oldPiPInitLayer ? ((RKPiPInitFn)oldPiPInitLayer)(self,cmd,layer) : nil;
+    registerPiPController(out);
+    return out;
+}
+static __attribute__((ns_returns_retained)) id pipInitSource(__attribute__((ns_consumed)) id self,SEL cmd,id src) {
+    id out=oldPiPInitSource ? ((RKPiPInitFn)oldPiPInitSource)(self,cmd,src) : nil;
+    registerPiPController(out);
+    return out;
+}
+static void onSetAutoStart(AVPictureInPictureController *pip,SEL cmd,BOOL canStart) {
+    if (pip) {
+        if (!trackedPiPs) trackedPiPs=NSHashTable.weakObjectsHashTable;
+        [trackedPiPs addObject:pip];
+    }
+    if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible()) canStart=YES;
+    if (oldSetAutoStart) ((void(*)(id,SEL,BOOL))oldSetAutoStart)(pip,cmd,canStart);
+}
+static void onClearCandidate(id m,SEL cmd,id p) {
+    if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() && p && p==activeAutoPiPPlayer &&
+        UIApplication.sharedApplication.applicationState!=UIApplicationStateActive && !flag(m,"isAdBreakActive")) {
+        return;
+    }
+    if (oldClearCandidate) ((void(*)(id,SEL,id))oldClearCandidate)(m,cmd,p);
+}
+static void onSetCandidate(id m,SEL cmd,id p,BOOL eligible,id reason) {
+    if (!eligible && RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() &&
+        p && p==activeAutoPiPPlayer && !flag(m,"isAdBreakActive")) {
+        eligible=YES;
+    }
+    if (oldSetCandidate) ((void(*)(id,SEL,id,BOOL,id))oldSetCandidate)(m,cmd,p,eligible,reason);
+}
+static void onSetCandidateOwner(id m,SEL cmd,id p,BOOL eligible,id owner,id reason) {
+    if (!eligible && RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() &&
+        p && p==activeAutoPiPPlayer && !flag(m,"isAdBreakActive")) {
+        eligible=YES;
+    }
+    if (oldSetCandidateOwner) ((void(*)(id,SEL,id,BOOL,id,id))oldSetCandidateOwner)(m,cmd,p,eligible,owner,reason);
+}
+void RSPrepareAutoPiP(id p) {
+    if (!NSThread.isMainThread || !p || !RSOn(@"autoPiP") || RSSplitIsActive()) return;
+    if (![AVPictureInPictureController isPictureInPictureSupported]) return;
+    id m=manager();
+    if (!m || flag(m,"isAdBreakActive")) return;
+    activeAutoPiPPlayer=p;
+    AVAudioSession *session=AVAudioSession.sharedInstance;
+    if (![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
+        [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:nil];
+        [session setActive:YES error:nil];
+    }
+    callBool(p,"setPipEnabled:",YES);
+    callBool(m,"setPipAutoStartReArmEnabled:",YES);
+    callBool(m,"setPipDisabledBackgroundAudioFixEnabled:",YES);
+    callBool(m,"setPipBackgroundRecoveryLifecycleSafetyEnabled:",YES);
+    callBool(m,"setPipRestoreUserInterfaceDelegateEnabled:",YES);
+    callBool(m,"setInAppPiPWithoutSettingEnabled:",YES);
+    if (!flag(m,"pictureInPictureEnabled") && RKMatch(m,"enablePictureInPicture:isUserInitiated:","v24@0:8B16B20"))
+        ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(m,sel_registerName("enablePictureInPicture:isUserInitiated:"),YES,NO);
+    if (readObject(m,"videoPlayer")!=p) {
+        if (RKMatch(m,"setPiPCandidatePlayerImmediately:eligible:reason:","v36@0:8@16B24@28")) {
+            ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(m,sel_registerName("setPiPCandidatePlayerImmediately:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
+        } else if (oldSetCandidate) {
+            ((void(*)(id,SEL,id,BOOL,id))oldSetCandidate)(m,sel_registerName("setPiPCandidatePlayer:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
+        } else if (RKMatch(m,"setPiPCandidatePlayer:eligible:reason:","v36@0:8@16B24@28")) {
+            ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(m,sel_registerName("setPiPCandidatePlayer:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
+        }
+    }
+    if (trackedPiPs) {
+        for (AVPictureInPictureController *pip in trackedPiPs.allObjects) forceAutoStartOnController(pip);
+    }
 }
 static void notifyUser(UIView *view, NSString *message) {
     UIView *host=view.window ?: view;
@@ -98,6 +196,8 @@ static void notifyUser(UIView *view, NSString *message) {
     if ([AVPictureInPictureController isPictureInPictureSupported]) {
         self.pip=[[AVPictureInPictureController alloc] initWithPlayerLayer:self.layer];
         self.pip.delegate=self;
+        if (@available(iOS 14.2, *))
+            self.pip.canStartPictureInPictureAutomaticallyFromInline=RSOn(@"autoPiP");
     }
 }
 - (BOOL)startInWindow:(UIWindow *)window urls:(NSArray<NSURL *> *)urls clip:(NSString *)clip time:(double)seconds fbPlayer:(id)fbPlayer {
@@ -213,13 +313,18 @@ BOOL RKFallbackPiPIsActive(void) {
         [weakSelf reloadMenu];
     }];
     mini.state=RSOn(@"mini")?UIMenuElementStateOn:UIMenuElementStateOff;
+    UIAction *minimal=[UIAction actionWithTitle:@"Chế độ lược giản" image:[UIImage systemImageNamed:RSOn(@"cleanReels")?@"eye.slash.fill":@"eye"] identifier:nil handler:^(UIAction *action){
+        RSSet(@"cleanReels",@(!RSOn(@"cleanReels")));
+        [weakSelf reloadMenu];
+    }];
+    minimal.state=RSOn(@"cleanReels")?UIMenuElementStateOn:UIMenuElementStateOff;
     UIAction *settings=[UIAction actionWithTitle:@"Cài đặt ReelKit…" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(UIAction *action){
         RSPresent(weakSelf.window.rootViewController);
     }];
     UIAction *split=[UIAction actionWithTitle:@"Chia đôi Home & Reels" image:[UIImage systemImageNamed:@"rectangle.split.1x2"] identifier:nil handler:^(UIAction *action){
         RSPresentSplit();
     }];
-    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,split,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
+    self.menu=[UIMenu menuWithTitle:@"ReelKit" children:@[settings,split,minimal,mini,[UIMenu menuWithTitle:@"Ẩn quảng cáo" children:actions]]];
 }
 - (void)startFallbackPiP:(UIWindow *)window {
     NSString *clip=nil; NSArray<NSURL *> *urls=nil; double pos=0; id fb=nil; UIWindow *w=nil;
@@ -287,6 +392,7 @@ BOOL RKFallbackPiPIsActive(void) {
 + (void)openSettings:(UIButton *)sender;
 + (void)downloadReel:(UIButton *)sender;
 + (void)openSplit:(UIButton *)sender;
++ (void)toggleMinimal:(UIButton *)sender;
 @end
 @implementation RS579OverlayActions
 + (UIViewController *)ownerOf:(UIView *)view {
@@ -307,7 +413,33 @@ BOOL RKFallbackPiPIsActive(void) {
 + (void)openSplit:(UIButton *)sender {
     RSPresentSplit();
 }
++ (void)toggleMinimal:(UIButton *)sender {
+    BOOL next=!RSOn(@"cleanReels");
+    RSSet(@"cleanReels",@(next));
+    notifyUser(sender.superview,next?@"Đã bật chế độ lược giản.":@"Đã tắt chế độ lược giản.");
+}
 @end
+static void applyOverlayStyle(UIViewController *vc) {
+    if (!vc) return;
+    BOOL clean=RSOn(@"cleanReels");
+    RK579Button *pip=objc_getAssociatedObject(vc,&buttonKey);
+    UIButton *clear=objc_getAssociatedObject(vc,&clearButtonKey);
+    UIButton *dl=objc_getAssociatedObject(vc,&dlButtonKey);
+    UIButton *cfg=objc_getAssociatedObject(vc,&cfgButtonKey);
+    UIButton *sp=objc_getAssociatedObject(vc,&splitButtonKey);
+    if (pip) {
+        pip.alpha=clean?0.42:1.0;
+        [pip reloadMenu];
+    }
+    if (clear) {
+        [clear setImage:[UIImage systemImageNamed:clean?@"eye.slash.fill":@"eye"] forState:UIControlStateNormal];
+        clear.alpha=clean?0.48:1.0;
+        clear.accessibilityValue=clean?@"Đang bật":@"Đang tắt";
+    }
+    if (dl) dl.hidden=clean;
+    if (cfg) cfg.hidden=clean;
+    if (sp) sp.hidden=clean || RSSplitIsActive();
+}
 static UIButton *overlayButton(NSString *symbol,NSString *label,SEL action) {
     UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
     b.translatesAutoresizingMaskIntoConstraints=NO;
@@ -324,13 +456,19 @@ static UIButton *overlayButton(NSString *symbol,NSString *label,SEL action) {
 }
 static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
     ((void(*)(id,SEL,BOOL))appear)(vc,cmd,animated);
+    RSSplitRememberReelsVC(vc);
     RKMiniAppear(vc);
     if (!RKIsHistoryMiniPinnedFor(vc)) {
         RSPlayerShown(vc);
         RSAppear(vc);
     }
     UIView *view=vc.viewIfLoaded;
-    if (!view || objc_getAssociatedObject(vc,&buttonKey)) return;
+    if (!view || objc_getAssociatedObject(vc,&buttonKey)) {
+        if (view) applyOverlayStyle(vc);
+        return;
+    }
+    if (!trackedOverlays) trackedOverlays=NSHashTable.weakObjectsHashTable;
+    [trackedOverlays addObject:vc];
     RK579Button *button=[[RK579Button alloc] initWithFrame:CGRectZero];
     button.translatesAutoresizingMaskIntoConstraints=NO;
     [button setImage:AVPictureInPictureController.pictureInPictureButtonStartImage forState:UIControlStateNormal];
@@ -351,7 +489,13 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
         [button.widthAnchor constraintEqualToConstant:44],
         [button.heightAnchor constraintEqualToConstant:44]]];
     objc_setAssociatedObject(vc,&buttonKey,button,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIView *anchor=button;
+    UIButton *clear=overlayButton(@"eye",@"Chế độ lược giản Reels",@selector(toggleMinimal:));
+    [view addSubview:clear];
+    [NSLayoutConstraint activateConstraints:@[
+        [clear.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [clear.topAnchor constraintEqualToAnchor:button.bottomAnchor constant:10]]];
+    objc_setAssociatedObject(vc,&clearButtonKey,clear,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *anchor=clear;
     if (RSOn(@"downloads")) {
         UIButton *dl=overlayButton(@"arrow.down.to.line",@"Tải video",@selector(downloadReel:));
         [view addSubview:dl];
@@ -375,6 +519,7 @@ static void didAppear(UIViewController *vc,SEL cmd,BOOL animated) {
             [sp.topAnchor constraintEqualToAnchor:cfg.bottomAnchor constant:10]]];
         objc_setAssociatedObject(vc,&splitButtonKey,sp,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    applyOverlayStyle(vc);
 }
 static void willDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerSaveBeforeHide(vc);
@@ -385,11 +530,14 @@ static void didDisappear(UIViewController *vc,SEL cmd,BOOL animated) {
     RSPlayerHidden(vc);
     RSDisappear(vc);
     RKMiniDisappear(vc);
+    [trackedOverlays removeObject:vc];
     [objc_getAssociatedObject(vc,&buttonKey) removeFromSuperview];
+    [objc_getAssociatedObject(vc,&clearButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&dlButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&cfgButtonKey) removeFromSuperview];
     [objc_getAssociatedObject(vc,&splitButtonKey) removeFromSuperview];
     objc_setAssociatedObject(vc,&buttonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(vc,&clearButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&dlButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&cfgButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(vc,&splitButtonKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -409,13 +557,34 @@ __attribute__((constructor)) static void installReelKit(void) {
         RKInstall();
         Class config=objc_getClass("_TtC11FBUddConfig11FBUddConfig");
         const char *flags[]={"enablePictureInPicture","enableLongPressPipOption","enablePipStuckPlaceholderFix",
-                             "enablePiPSkipControls"};
+                             "enablePiPSkipControls","enablePipAutoStartReArm","enablePipDisabledBackgroundAudioFix",
+                             "enablePipRestoreUserInterfaceDelegate","enablePipBackgroundRecoveryLifecycleSafety"};
         for (unsigned i=0;i<sizeof(flags)/sizeof(*flags);i++)
             RKReplace(config,flags[i],"B16@0:8",(IMP)yesValue,NULL);
         RKReplace(config,"pictureInPictureDefaultOff","B16@0:8",(IMP)noValue,NULL);
         RKReplace(config,"enablePipInertWhenDisabled","B16@0:8",(IMP)noValue,NULL);
         RKReplace(object_getClass(objc_getClass("FNFExperimentSurfaceHelper")),
             "enablePiPRenderingFixForLoggingProvider:adminMc:","B32@0:8@16@24",(IMP)renderFix,NULL);
+        Class pipCls=AVPictureInPictureController.class;
+        RKReplace(pipCls,"initWithPlayerLayer:","@24@0:8@16",(IMP)pipInitLayer,&oldPiPInitLayer);
+        RKReplace(pipCls,"initWithContentSource:","@24@0:8@16",(IMP)pipInitSource,&oldPiPInitSource);
+        RKReplace(pipCls,"setCanStartPictureInPictureAutomaticallyFromInline:","v20@0:8B16",(IMP)onSetAutoStart,&oldSetAutoStart);
+        Class pipMgr=objc_getClass("_TtC23FBVideoPictureInPicture30FBVideoPictureInPictureManager");
+        RKReplace(pipMgr,"clearPiPCandidatePlayerIfMatches:","v24@0:8@16",(IMP)onClearCandidate,&oldClearCandidate);
+        RKReplace(pipMgr,"setPiPCandidatePlayer:eligible:reason:","v36@0:8@16B24@28",(IMP)onSetCandidate,&oldSetCandidate);
+        RKReplace(pipMgr,"setPiPCandidatePlayer:eligible:ownerSession:reason:","v44@0:8@16B24@28@36",(IMP)onSetCandidateOwner,&oldSetCandidateOwner);
+        [NSNotificationCenter.defaultCenter addObserverForName:RSChanged object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *n){
+            if ([n.object isEqual:@"cleanReels"] && trackedOverlays) {
+                for (UIViewController *vc in trackedOverlays.allObjects) applyOverlayStyle(vc);
+            }
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+            if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() && trackedPiPs) {
+                for (AVPictureInPictureController *pip in trackedPiPs.allObjects) forceAutoStartOnController(pip);
+            }
+        }];
         Class player=objc_getClass("FBVideoHomeUnifiedPlayerViewController");
         RKInstallMini(player);
         RKInstallRefresh();
