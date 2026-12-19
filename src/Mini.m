@@ -118,7 +118,7 @@ static NSArray<NSURL *> *sources(id playback,id item) {
 @property(nonatomic) double seen,position,resumeTime,resumeAt,started,refreshUntil,leftAt,historyGuardUntil;
 @property(nonatomic,copy) NSString *historyLaunchClip;
 @property(nonatomic) double historyLaunchExpires;
-@property(nonatomic) BOOL playing,muted,pausedByUser,controlsVisible,manual,restoring,visible,away,waiting,startedMini,poppedBack,historyPinned;
+@property(nonatomic) BOOL playing,muted,pausedByUser,controlsVisible,manual,restoring,visible,away,waiting,startedMini,poppedBack,historyPinned,standaloneHistory;
 @property(nonatomic) CGFloat customWidth;
 @property(nonatomic) CGPoint customCenter;
 @property(nonatomic) BOOL hasCustomLayout;
@@ -231,6 +231,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     UIViewController *under=self.historyUnderlyingVC;
     BOOL wasPinned=self.historyPinned;
     clearHistoryPin(self);
+    self.standaloneHistory=NO;
     self.historyLaunchClip=nil;
     self.away=NO;
     [self clear]; self.urls=nil;self.playing=NO;self.resumeID=nil;
@@ -494,6 +495,21 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     v.alpha=0;[UIView animateWithDuration:.18 animations:^{v.alpha=1;}];
 }
 - (void)restore {
+    // 0. Standalone History Reel mini player reopens our isolated History player!
+    if (self.standaloneHistory && self.clip.length && self.urls.count) {
+        NSString *clip=self.clip;
+        NSArray<NSURL *> *urls=self.urls;
+        double pos=self.startedMini?RKTime(CMTimeGetSeconds(self.player.currentTime),self.position):self.position;
+        BOOL muted=self.muted;
+        clearHistoryPin(self);
+        self.standaloneHistory=NO;
+        self.away=NO;
+        [self clear];
+        self.urls=nil;
+        self.playing=NO;
+        RSReopenHistoryEntry(clip,urls,pos,muted);
+        return;
+    }
     // 1. If we pushed a Profile or sub-screen on top of the Reel VC, pop right back to it!
     UIViewController *pushed=self.pushedOwner;
     if (pushed && pushed.navigationController && [pushed.navigationController.viewControllers containsObject:pushed]) {
@@ -663,6 +679,39 @@ BOOL RKCurrentReelInfo(NSString **clipOut, NSArray<NSURL *> **urlsOut, double *p
     if (playbackOut) *playbackOut=p;
     if (windowOut) *windowOut=s.window ?: activeKeyWindow();
     return s.urls.count>0;
+}
+NSArray<NSURL *> *RKExtractReelURLs(id playback) {
+    if (!playback) return @[];
+    id item=field(playback,"currentVideoPlaybackItem");
+    return sources(playback,item);
+}
+void RKStartHistoryMiniPlayer(NSString *clip, NSArray<NSURL *> *urls, double seconds, BOOL muted) {
+    if (!clip.length || !urls.count || !RSOn(@"mini")) return;
+    UIWindow *w=activeKeyWindow();
+    if (!w) return;
+    RKMiniSession *s=session(w,YES);
+    if (!s) return;
+    lastSession=s;
+    UIViewController *priorOwner=s.owner;
+    if (priorOwner) {
+        s.historyUnderlyingVC=priorOwner;
+        pauseUnderlyingVideo(priorOwner);
+    }
+    [s clear];
+    s.window=w;
+    s.clip=clip;
+    s.urls=urls;
+    s.position=isfinite(seconds)&&seconds>=0?seconds:0;
+    s.muted=muted;
+    s.playing=YES;
+    s.seen=now();
+    s.away=YES;
+    s.poppedBack=YES;
+    s.pushedOwner=nil;
+    s.historyPinned=YES;
+    s.standaloneHistory=YES;
+    s.historyLaunchClip=nil;
+    [s show];
 }
 void RKMarkHistoryLaunch(NSString *videoID) {
     if (!videoID.length) return;
