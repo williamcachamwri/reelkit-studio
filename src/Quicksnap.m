@@ -35,6 +35,10 @@ static IMP oldOpticTakePhoto, oldWrapperTakePhoto, oldNativeCapturePhoto;
 static IMP oldOpticNextFrame, oldWrapperNextFrame;
 static IMP oldPhotoResultImage, oldSampleBufferImage;
 static IMP oldNativeCaptureDelegate, oldOpticCaptureDelegate;
+static IMP oldAVCapturePhoto, oldFBCaptureOutput, oldSCPCaptureOutput;
+static os_unfair_lock dynamicHookLock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<Class, NSValue *> *dynamicDelegateIMPs;
+static atomic_int captureHookHits;
 static atomic_bool qsHooksInstalled;
 static atomic_bool qsLoadQueued;
 static BOOL globalHooksInstalled;
@@ -376,7 +380,9 @@ static void qsViewerDisappear(UIViewController *vc, SEL cmd, BOOL animated) {
 - (CVPixelBufferRef)previewPixelBuffer { return _buffer; }
 - (BOOL)isRawPhoto { return NO; }
 - (NSDictionary<NSString *, id> *)metadata {
-    return _realPhoto ? _realPhoto.metadata : @{};
+    NSMutableDictionary *meta = _realPhoto.metadata ? [_realPhoto.metadata mutableCopy] : [NSMutableDictionary dictionary];
+    meta[@"Orientation"] = @1;
+    return meta;
 }
 - (AVCaptureResolvedPhotoSettings *)resolvedSettings {
     return _realPhoto.resolvedSettings;
@@ -393,15 +399,92 @@ static void qsViewerDisappear(UIViewController *vc, SEL cmd, BOOL animated) {
 }
 @end
 
+static void patchUIImageIvar(id obj, UIImage *img) {
+    if (!obj || !img) return;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), "image");
+    if (!iv) return;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (enc && strcmp(enc, "@\"UIImage\"") == 0) {
+        object_setIvar(obj, iv, img);
+    }
+}
+
 static id wrapCapturedPhoto(AVCapturePhoto *realPhoto) {
     UIImage *img = activePendingImage(YES);
     if (!img) return nil;
+    atomic_fetch_add(&captureHookHits, 1);
     CVPixelBufferRef pb = copyActivePendingBuffer(YES);
     RKMockedCapturePhoto *mock = [RKMockedCapturePhoto new];
     mock.realPhoto = realPhoto;
     mock.image = img;
     mock.buffer = pb;
     return mock;
+}
+
+static void qsFBCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    id mock = wrapCapturedPhoto(photo);
+    if (mock && oldFBCaptureOutput) {
+        ((void(*)(id, SEL, id, id, id))oldFBCaptureOutput)(self, cmd, output, mock, nil);
+        return;
+    }
+    if (oldFBCaptureOutput) ((void(*)(id, SEL, id, id, id))oldFBCaptureOutput)(self, cmd, output, photo, error);
+}
+static void qsSCPCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    id mock = wrapCapturedPhoto(photo);
+    if (mock && oldSCPCaptureOutput) {
+        ((void(*)(id, SEL, id, id, id))oldSCPCaptureOutput)(self, cmd, output, mock, nil);
+        return;
+    }
+    if (oldSCPCaptureOutput) ((void(*)(id, SEL, id, id, id))oldSCPCaptureOutput)(self, cmd, output, photo, error);
+}
+static void qsDynamicCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    IMP orig = NULL;
+    os_unfair_lock_lock(&dynamicHookLock);
+    Class c = object_getClass(self);
+    while (c && !orig) {
+        NSValue *v = [dynamicDelegateIMPs objectForKey:c];
+        if (v) orig = (IMP)v.pointerValue;
+        c = class_getSuperclass(c);
+    }
+    os_unfair_lock_unlock(&dynamicHookLock);
+    id mock = wrapCapturedPhoto(photo);
+    if (mock && orig) {
+        ((void(*)(id, SEL, id, id, id))orig)(self, cmd, output, mock, nil);
+        return;
+    }
+    if (orig) ((void(*)(id, SEL, id, id, id))orig)(self, cmd, output, photo, error);
+}
+static void qsNativeCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error);
+static void qsOpticCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error);
+static void hookCaptureDelegateClassIfNeeded(id delegate) {
+    if (!delegate) return;
+    SEL sel = sel_registerName("captureOutput:didFinishProcessingPhoto:error:");
+    Class cls = object_getClass(delegate);
+    if (!cls || cls == NSObject.class) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || strcmp(enc, "v40@0:8@16@24@32") != 0) return;
+    while (cls && cls != NSObject.class) {
+        Class superCls = class_getSuperclass(cls);
+        if (!superCls || class_getInstanceMethod(superCls, sel) != m) break;
+        cls = superCls;
+    }
+    if (!cls || cls == NSObject.class) return;
+    IMP cur = method_getImplementation(m);
+    if (!cur || cur == (IMP)qsDynamicCaptureOutput || cur == (IMP)qsFBCaptureOutput ||
+        cur == (IMP)qsSCPCaptureOutput || cur == (IMP)qsNativeCaptureOutput ||
+        cur == (IMP)qsOpticCaptureOutput) return;
+    os_unfair_lock_lock(&dynamicHookLock);
+    if (![dynamicDelegateIMPs objectForKey:cls]) {
+        [dynamicDelegateIMPs setObject:[NSValue valueWithPointer:cur] forKey:cls];
+        method_setImplementation(m, (IMP)qsDynamicCaptureOutput);
+    }
+    os_unfair_lock_unlock(&dynamicHookLock);
+}
+static void qsAVCapturePhoto(AVCapturePhotoOutput *self, SEL cmd, AVCapturePhotoSettings *settings, id delegate) {
+    if (activePendingImage(NO) && delegate) hookCaptureDelegateClassIfNeeded(delegate);
+    if (oldAVCapturePhoto) ((void(*)(id, SEL, id, id))oldAVCapturePhoto)(self, cmd, settings, delegate);
 }
 
 static void qsNativeCaptureOutput(id self, SEL cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
@@ -427,7 +510,19 @@ static void qsNativeCapturePhoto(id self, SEL cmd, void (^completion)(id result,
         return;
     }
     void (^wrapped)(id, NSError *) = ^(id result, NSError *error) {
-        if (result) activePendingImage(YES);
+        UIImage *img = activePendingImage(YES);
+        if (img) {
+            atomic_fetch_add(&captureHookHits, 1);
+            if ([result isKindOfClass:UIImage.class]) {
+                completion(img, nil);
+                return;
+            }
+            if (result) {
+                patchUIImageIvar(result, img);
+                completion(result, nil);
+                return;
+            }
+        }
         completion(result, error);
     };
     if (oldNativeCapturePhoto) ((void(*)(id, SEL, id))oldNativeCapturePhoto)(self, cmd, wrapped);
@@ -438,9 +533,13 @@ static void qsOpticTakePhoto(id self, SEL cmd, void (^completion)(id result, NSE
         return;
     }
     void (^wrapped)(id, NSError *) = ^(id result, NSError *error) {
-        if (result) {
-            activePendingImage(YES);
+        UIImage *img = result ? activePendingImage(YES) : nil;
+        if (result && img) {
+            atomic_fetch_add(&captureHookHits, 1);
+            patchUIImageIvar(result, img);
             completion(result, nil);
+        } else if (result) {
+            completion(result, error);
         } else {
             RSNotice(@"Camera chưa sẵn sàng để gửi ảnh từ thư viện.");
             completion(nil, error);
@@ -454,9 +553,13 @@ static void qsWrapperTakePhoto(id self, SEL cmd, void (^completion)(id result, N
         return;
     }
     void (^wrapped)(id, NSError *) = ^(id result, NSError *error) {
-        if (result) {
-            activePendingImage(YES);
+        UIImage *img = result ? activePendingImage(YES) : nil;
+        if (result && img) {
+            atomic_fetch_add(&captureHookHits, 1);
+            patchUIImageIvar(result, img);
             completion(result, nil);
+        } else if (result) {
+            completion(result, error);
         } else {
             RSNotice(@"Camera chưa sẵn sàng để gửi ảnh từ thư viện.");
             completion(nil, error);
@@ -465,6 +568,7 @@ static void qsWrapperTakePhoto(id self, SEL cmd, void (^completion)(id result, N
     if (oldWrapperTakePhoto) ((void(*)(id, SEL, id))oldWrapperTakePhoto)(self, cmd, wrapped);
 }
 static void qsOpticNextFrame(id self, SEL cmd, NSString *deviceID, void (^completion)(id sample)) {
+    UIImage *img = activePendingImage(NO);
     CVPixelBufferRef pb = copyActivePendingBuffer(YES);
     Class sampleCls = objc_getClass("_TtC14MSGCameraOptic20IGCameraSampleBuffer");
     if (pb && completion && sampleCls &&
@@ -473,6 +577,8 @@ static void qsOpticNextFrame(id self, SEL cmd, NSString *deviceID, void (^comple
             [sampleCls alloc], sel_registerName("initWithImageBuffer:"), pb);
         CFRelease(pb);
         if (sample) {
+            atomic_fetch_add(&captureHookHits, 1);
+            if (img) patchUIImageIvar(sample, img);
             dispatch_async(dispatch_get_main_queue(), ^{ completion(sample); });
             return;
         }
@@ -481,6 +587,7 @@ static void qsOpticNextFrame(id self, SEL cmd, NSString *deviceID, void (^comple
     if (oldOpticNextFrame) ((void(*)(id, SEL, id, id))oldOpticNextFrame)(self, cmd, deviceID, completion);
 }
 static void qsWrapperNextFrame(id self, SEL cmd, id deviceID, void (^completion)(id sample)) {
+    UIImage *img = activePendingImage(NO);
     CVPixelBufferRef pb = copyActivePendingBuffer(YES);
     Class sampleCls = objc_getClass("_TtC14MSGCameraOptic20IGCameraSampleBuffer");
     if (pb && completion && sampleCls &&
@@ -489,6 +596,8 @@ static void qsWrapperNextFrame(id self, SEL cmd, id deviceID, void (^completion)
             [sampleCls alloc], sel_registerName("initWithImageBuffer:"), pb);
         CFRelease(pb);
         if (sample) {
+            atomic_fetch_add(&captureHookHits, 1);
+            if (img) patchUIImageIvar(sample, img);
             dispatch_async(dispatch_get_main_queue(), ^{ completion(sample); });
             return;
         }
@@ -508,7 +617,7 @@ static id qsSampleBufferImage(id self, SEL cmd) {
 }
 
 static UIControl *findCaptureButton(UIView *view, int depth) {
-    if (!view || depth > 10 || view.hidden) return nil;
+    if (!view || depth > 18 || view.hidden) return nil;
     if ([view isKindOfClass:UIControl.class] &&
         [view.accessibilityIdentifier isEqualToString:@"quicksnap-camera-capture-button"]) {
         return (UIControl *)view;
@@ -695,7 +804,7 @@ static UIControl *findCaptureButton(UIView *view, int depth) {
                 RSQuicksnapCropViewController *cropVC = [RSQuicksnapCropViewController new];
                 cropVC.sourceImage = upright;
                 cropVC.targetSize = resolveTargetSize(weakVC);
-                cropVC.modalPresentationStyle = UIModalPresentationFullScreen;
+                cropVC.modalPresentationStyle = UIModalPresentationOverFullScreen;
                 cropVC.onUseImage = ^(UIImage *cropped) {
                     UIViewController *host = weakVC;
                     if (!cropped || !host) {
@@ -707,25 +816,34 @@ static UIControl *findCaptureButton(UIView *view, int depth) {
                         RSNotice(@"Không tạo được bộ đệm ảnh Quicksnap.");
                         return;
                     }
+                    int hitsBefore = atomic_load(&captureHookHits);
                     uint64_t gen = armPendingMedia(cropped, pb);
                     CFRelease(pb);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    void (^triggerCapture)(void) = ^{
                         if (RKMatch(host, "handleUpdatedLayoutCaptureButtonTap", "v16@0:8")) {
                             ((void(*)(id, SEL))objc_msgSend)(host, sel_registerName("handleUpdatedLayoutCaptureButtonTap"));
                         } else {
                             UIControl *btn = findCaptureButton(host.viewIfLoaded, 0);
                             if (btn) [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
                         }
-                    });
+                    };
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), triggerCapture);
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                         if (!isPendingUnconsumed(gen)) return;
                         UIControl *btn = findCaptureButton(host.viewIfLoaded, 0);
                         if (btn) [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
                     });
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4000 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (!isPendingUnconsumed(gen)) return;
+                        triggerCapture();
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6000 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                         if (isPendingUnconsumed(gen)) {
+                            int hitsAfter = atomic_load(&captureHookHits);
                             clearPendingMedia();
-                            RSNotice(@"Chưa chèn được ảnh (hãy thử bấm nút chụp thủ công trong 10 giây sau khi chọn ảnh hoặc kiểm tra quyền Camera).");
+                            RSNotice(hitsAfter > hitsBefore
+                                ? @"Đã chèn ảnh vào hook chụp nhưng Quicksnap chưa nhận. Hãy bấm nút chụp thủ công trong 10 giây."
+                                : @"Chưa kích hoạt được đường chụp ảnh Quicksnap. Hãy thử bấm nút chụp thủ công trong 10 giây sau khi chọn ảnh.");
                         }
                     });
                 };
@@ -892,6 +1010,14 @@ void RSInstallQuicksnap(void) {
         globalHooksInstalled = YES;
         activeQSViewers = NSHashTable.weakObjectsHashTable;
         activeQSProtectedViews = NSHashTable.weakObjectsHashTable;
+        NSPointerFunctionsOptions ko = NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality;
+        dynamicDelegateIMPs = [NSMapTable mapTableWithKeyOptions:ko valueOptions:NSPointerFunctionsStrongMemory];
+        RKReplace(AVCapturePhotoOutput.class, "capturePhotoWithSettings:delegate:", "v32@0:8@16@24",
+            (IMP)qsAVCapturePhoto, &oldAVCapturePhoto);
+        RKReplace(objc_getClass("FBCapturePhotoOutput"), "captureOutput:didFinishProcessingPhoto:error:",
+            "v40@0:8@16@24@32", (IMP)qsFBCaptureOutput, &oldFBCaptureOutput);
+        RKReplace(objc_getClass("SCPCapturePhotoOutput"), "captureOutput:didFinishProcessingPhoto:error:",
+            "v40@0:8@16@24@32", (IMP)qsSCPCaptureOutput, &oldSCPCaptureOutput);
         RKReplace(NSNotificationCenter.class, "postNotificationName:object:userInfo:", "v40@0:8@16@24@32",
             (IMP)qsNCPost, &oldNCPost);
         RKReplace(NSNotificationCenter.class, "postNotification:", "v24@0:8@16",
