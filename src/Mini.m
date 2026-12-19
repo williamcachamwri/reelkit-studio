@@ -139,6 +139,31 @@ static BOOL isHistoryOwned(UIViewController *vc, RKMiniSession *s) {
     return objc_getAssociatedObject(vc,&historyOwnedKey)!=nil ||
            (s.historyLaunchClip.length && now()<=s.historyLaunchExpires && [s.historyLaunchClip isEqual:s.clip]);
 }
+static NSHashTable *mutedByHistory;
+static void setMutedForHistory(id p, BOOL muted) {
+    if (!p || !RKMatch(p, "setMuted:callsite:reason:", "v36@0:8B16@20@28")) return;
+    ((void(*)(id,SEL,BOOL,id,id))objc_msgSend)(
+        p, sel_registerName("setMuted:callsite:reason:"), muted, @"ReelKitHistoryMini", @"history_mini");
+}
+static void restoreHistoryMutedPlayers(void) {
+    if (!mutedByHistory) return;
+    NSArray *list;
+    @synchronized(mutedByHistory) {
+        list = mutedByHistory.allObjects;
+        [mutedByHistory removeAllObjects];
+    }
+    for (id p in list) setMutedForHistory(p, NO);
+}
+static void silenceControllerForHistory(id p) {
+    if (!p) return;
+    if (!mutedByHistory) mutedByHistory = NSHashTable.weakObjectsHashTable;
+    @synchronized(mutedByHistory) {
+        [mutedByHistory addObject:p];
+    }
+    setMutedForHistory(p, YES);
+    if (RKMatch(p, "pauseFromCallsite:", "v24@0:8@16"))
+        ((void(*)(id,SEL,id))objc_msgSend)(p, sel_registerName("pauseFromCallsite:"), @"ReelKitHistoryMini");
+}
 static void pauseUnderlyingVideo(UIViewController *vc) {
     if (!vc) return;
     id p=field(vc,"videoPlaybackController");
@@ -146,8 +171,11 @@ static void pauseUnderlyingVideo(UIViewController *vc) {
         @try { p=[vc valueForKey:@"_videoPlaybackController"]; }
         @catch (NSException *exc) { p=nil; }
     }
-    if (p && RKMatch(p,"pauseFromCallsite:","v24@0:8@16"))
-        ((void(*)(id,SEL,id))objc_msgSend)(p,sel_registerName("pauseFromCallsite:"),@"ReelKitHistoryMini");
+    silenceControllerForHistory(p);
+    id prior=nil;
+    @try { prior=[vc valueForKey:@"_playbackControllerPlayingAtWillDisappear"]; }
+    @catch (NSException *exc) { prior=nil; }
+    if (prior && prior!=p) silenceControllerForHistory(prior);
 }
 static RKMiniSession *session(UIWindow *window,BOOL create) {
     if (!window) return nil;
@@ -231,6 +259,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
     UIViewController *under=self.historyUnderlyingVC;
     BOOL wasPinned=self.historyPinned;
     clearHistoryPin(self);
+    restoreHistoryMutedPlayers();
     self.standaloneHistory=NO;
     self.historyLaunchClip=nil;
     self.away=NO;
@@ -503,6 +532,7 @@ static UIButton *button(UIView *view, NSString *icon,NSString *title,id target,S
         double pos=self.startedMini?RKTime(CMTimeGetSeconds(self.player.currentTime),self.position):self.position;
         BOOL muted=self.muted;
         clearHistoryPin(self);
+        restoreHistoryMutedPlayers();
         self.standaloneHistory=NO;
         self.away=NO;
         [self clear];
@@ -694,12 +724,17 @@ void RKStartHistoryMiniPlayer(NSString *clip, NSArray<NSURL *> *urls, double sec
     if (!s) return;
     lastSession=s;
     UIViewController *priorOwner=s.owner;
+    id priorPlayback=s.playback;
+    if (priorPlayback) silenceControllerForHistory(priorPlayback);
     if (priorOwner) {
         s.historyUnderlyingVC=priorOwner;
         pauseUnderlyingVideo(priorOwner);
     }
     [s clear];
     s.window=w;
+    s.owner=nil;
+    s.visible=NO;
+    s.playback=nil;
     s.clip=clip;
     s.urls=urls;
     s.position=isfinite(seconds)&&seconds>=0?seconds:0;
@@ -725,7 +760,9 @@ BOOL RKIsHistoryMiniPinnedFor(UIViewController *vc) {
     if (!vc) return NO;
     UIWindow *w=vc.viewIfLoaded.window ?: activeKeyWindow();
     RKMiniSession *s=session(w,NO) ?: lastSession;
-    if (!s || s.owner==vc) return NO;
+    if (!s) return NO;
+    if (s.standaloneHistory && s.historyPinned && (s.away || s.tile)) return YES;
+    if (s.owner==vc) return NO;
     return (s.historyPinned && (s.away || s.tile)) ||
            (s.historyPoppingOwner && s.historyPoppingOwner!=vc && s.historyGuardUntil>now());
 }
@@ -780,7 +817,7 @@ void RKMiniAppear(UIViewController *vc) {
     }
     // Backing out of a History Reel exposes the underlying Reels tab or News Feed.
     // Keep the pinned History Mini Player alive and silence the underlying player.
-    if (s.owner!=vc && ((s.historyPinned && (s.away || s.tile)) ||
+    if ((s.standaloneHistory || s.owner!=vc) && ((s.historyPinned && (s.away || s.tile)) ||
                         (s.historyPoppingOwner && s.historyGuardUntil>now()))) {
         s.historyUnderlyingVC=vc;
         pauseUnderlyingVideo(vc);
@@ -865,6 +902,7 @@ static void progress(UIViewController *vc,SEL cmd,id vid,double percent,double t
     ((void(*)(id,SEL,id,double,double,id,id,id))oldProgress)(vc,cmd,vid,percent,time,context,p,manager);
     if (![NSThread isMainThread]) return;
     if (RKIsHistoryMiniPinnedFor(vc)) {
+        silenceControllerForHistory(p);
         pauseUnderlyingVideo(vc);
         return;
     }
@@ -887,6 +925,7 @@ static void started(UIViewController *vc,SEL cmd,id video,NSInteger position,id 
     ((void(*)(id,SEL,id,NSInteger,id,id))oldStart)(vc,cmd,video,position,analytics,p);
     if (![NSThread isMainThread]) return;
     if (RKIsHistoryMiniPinnedFor(vc)) {
+        silenceControllerForHistory(p);
         pauseUnderlyingVideo(vc);
         return;
     }
