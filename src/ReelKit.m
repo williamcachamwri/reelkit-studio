@@ -12,8 +12,7 @@ void RKMiniDisappear(UIViewController *vc);
 static NSString *const preferences=@"ReelKit579.filters";
 static char buttonKey,clearButtonKey,danmakuButtonKey,dlButtonKey,cfgButtonKey,splitButtonKey;
 static IMP appear,willDisappearIMP,disappear;
-static IMP oldPiPInitLayer,oldPiPInitSource,oldSetAutoStart;
-static IMP oldClearCandidate,oldSetCandidate,oldSetCandidateOwner;
+static IMP oldSetAutoStart,oldClearCandidate;
 static NSHashTable<AVPictureInPictureController *> *trackedPiPs;
 static NSHashTable<UIViewController *> *trackedOverlays;
 static __weak id activeAutoPiPPlayer;
@@ -34,8 +33,13 @@ static void callBool(id target,const char *name,BOOL val) {
     if (target && RKMatch(target,name,"v20@0:8B16"))
         ((void(*)(id,SEL,BOOL))objc_msgSend)(target,sel_registerName(name),val);
 }
+static NSHashTable<AVPictureInPictureController *> *pipRegistry(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ trackedPiPs=NSHashTable.weakObjectsHashTable; });
+    return trackedPiPs;
+}
 static void forceAutoStartOnController(AVPictureInPictureController *pip) {
-    if (!pip || ![pip isKindOfClass:AVPictureInPictureController.class]) return;
+    if (!NSThread.isMainThread || !pip || ![pip isKindOfClass:AVPictureInPictureController.class]) return;
     if (!RSOn(@"autoPiP") || RSSplitIsActive() || !RSIsReelsVisible()) return;
     if (@available(iOS 14.2, *)) {
         if (oldSetAutoStart) {
@@ -45,82 +49,41 @@ static void forceAutoStartOnController(AVPictureInPictureController *pip) {
         }
     }
 }
-static void registerPiPController(id pip) {
-    if (!pip || ![pip isKindOfClass:AVPictureInPictureController.class]) return;
-    if (!trackedPiPs) trackedPiPs=NSHashTable.weakObjectsHashTable;
-    [trackedPiPs addObject:(AVPictureInPictureController *)pip];
-    forceAutoStartOnController((AVPictureInPictureController *)pip);
-}
-typedef __attribute__((ns_returns_retained)) id (*RKPiPInitFn)(__attribute__((ns_consumed)) id,SEL,id);
-static __attribute__((ns_returns_retained)) id pipInitLayer(__attribute__((ns_consumed)) id self,SEL cmd,id layer) {
-    id out=oldPiPInitLayer ? ((RKPiPInitFn)oldPiPInitLayer)(self,cmd,layer) : nil;
-    registerPiPController(out);
-    return out;
-}
-static __attribute__((ns_returns_retained)) id pipInitSource(__attribute__((ns_consumed)) id self,SEL cmd,id src) {
-    id out=oldPiPInitSource ? ((RKPiPInitFn)oldPiPInitSource)(self,cmd,src) : nil;
-    registerPiPController(out);
-    return out;
-}
 static void onSetAutoStart(AVPictureInPictureController *pip,SEL cmd,BOOL canStart) {
     if (pip) {
-        if (!trackedPiPs) trackedPiPs=NSHashTable.weakObjectsHashTable;
-        [trackedPiPs addObject:pip];
+        NSHashTable *reg=pipRegistry();
+        @synchronized(reg) { [reg addObject:pip]; }
     }
     if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible()) canStart=YES;
     if (oldSetAutoStart) ((void(*)(id,SEL,BOOL))oldSetAutoStart)(pip,cmd,canStart);
 }
 static void onClearCandidate(id m,SEL cmd,id p) {
-    if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() && p && p==activeAutoPiPPlayer &&
+    if (NSThread.isMainThread && RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() &&
+        p && p==activeAutoPiPPlayer &&
         UIApplication.sharedApplication.applicationState!=UIApplicationStateActive && !flag(m,"isAdBreakActive")) {
         return;
     }
     if (oldClearCandidate) ((void(*)(id,SEL,id))oldClearCandidate)(m,cmd,p);
 }
-static void onSetCandidate(id m,SEL cmd,id p,BOOL eligible,id reason) {
-    if (!eligible && RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() &&
-        p && p==activeAutoPiPPlayer && !flag(m,"isAdBreakActive")) {
-        eligible=YES;
-    }
-    if (oldSetCandidate) ((void(*)(id,SEL,id,BOOL,id))oldSetCandidate)(m,cmd,p,eligible,reason);
-}
-static void onSetCandidateOwner(id m,SEL cmd,id p,BOOL eligible,id owner,id reason) {
-    if (!eligible && RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() &&
-        p && p==activeAutoPiPPlayer && !flag(m,"isAdBreakActive")) {
-        eligible=YES;
-    }
-    if (oldSetCandidateOwner) ((void(*)(id,SEL,id,BOOL,id,id))oldSetCandidateOwner)(m,cmd,p,eligible,owner,reason);
-}
 void RSPrepareAutoPiP(id p) {
-    if (!NSThread.isMainThread || !p || !RSOn(@"autoPiP") || RSSplitIsActive()) return;
+    if (!NSThread.isMainThread || !p || !RSOn(@"autoPiP") || RSSplitIsActive() || !RSIsReelsVisible()) return;
     if (![AVPictureInPictureController isPictureInPictureSupported]) return;
-    id m=manager();
-    if (!m || flag(m,"isAdBreakActive")) return;
-    activeAutoPiPPlayer=p;
-    AVAudioSession *session=AVAudioSession.sharedInstance;
-    if (![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
-        [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:nil];
-        [session setActive:YES error:nil];
-    }
-    callBool(p,"setPipEnabled:",YES);
-    callBool(m,"setPipAutoStartReArmEnabled:",YES);
-    callBool(m,"setPipDisabledBackgroundAudioFixEnabled:",YES);
-    callBool(m,"setPipBackgroundRecoveryLifecycleSafetyEnabled:",YES);
-    callBool(m,"setPipRestoreUserInterfaceDelegateEnabled:",YES);
-    callBool(m,"setInAppPiPWithoutSettingEnabled:",YES);
-    if (!flag(m,"pictureInPictureEnabled") && RKMatch(m,"enablePictureInPicture:isUserInitiated:","v24@0:8B16B20"))
-        ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(m,sel_registerName("enablePictureInPicture:isUserInitiated:"),YES,NO);
-    if (readObject(m,"videoPlayer")!=p) {
-        if (RKMatch(m,"setPiPCandidatePlayerImmediately:eligible:reason:","v36@0:8@16B24@28")) {
-            ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(m,sel_registerName("setPiPCandidatePlayerImmediately:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
-        } else if (oldSetCandidate) {
-            ((void(*)(id,SEL,id,BOOL,id))oldSetCandidate)(m,sel_registerName("setPiPCandidatePlayer:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
-        } else if (RKMatch(m,"setPiPCandidatePlayer:eligible:reason:","v36@0:8@16B24@28")) {
-            ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(m,sel_registerName("setPiPCandidatePlayer:eligible:reason:"),p,YES,@"ReelKitAutoPiP");
+    @try {
+        id m=manager();
+        if (!m || flag(m,"isAdBreakActive")) return;
+        activeAutoPiPPlayer=p;
+        callBool(m,"setPipAutoStartReArmEnabled:",YES);
+        callBool(m,"setPipDisabledBackgroundAudioFixEnabled:",YES);
+        if (!flag(m,"pictureInPictureEnabled") && RKMatch(m,"enablePictureInPicture:isUserInitiated:","v24@0:8B16B20"))
+            ((void(*)(id,SEL,BOOL,BOOL))objc_msgSend)(m,sel_registerName("enablePictureInPicture:isUserInitiated:"),YES,NO);
+        if (!readObject(m,"videoPlayer") && RKMatch(m,"setPiPCandidatePlayer:eligible:reason:","v36@0:8@16B24@28")) {
+            ((void(*)(id,SEL,id,BOOL,id))objc_msgSend)(m,sel_registerName("setPiPCandidatePlayer:eligible:reason:"),p,YES,@"ReelKit");
         }
-    }
-    if (trackedPiPs) {
-        for (AVPictureInPictureController *pip in trackedPiPs.allObjects) forceAutoStartOnController(pip);
+        NSHashTable *reg=pipRegistry();
+        NSArray<AVPictureInPictureController *> *list;
+        @synchronized(reg) { list=reg.allObjects; }
+        for (AVPictureInPictureController *pip in list) forceAutoStartOnController(pip);
+    } @catch (NSException *exc) {
     }
 }
 static void notifyUser(UIView *view, NSString *message) {
@@ -595,8 +558,7 @@ __attribute__((constructor)) static void installReelKit(void) {
         RKInstall();
         Class config=objc_getClass("_TtC11FBUddConfig11FBUddConfig");
         const char *flags[]={"enablePictureInPicture","enableLongPressPipOption","enablePipStuckPlaceholderFix",
-                             "enablePiPSkipControls","enablePipAutoStartReArm","enablePipDisabledBackgroundAudioFix",
-                             "enablePipRestoreUserInterfaceDelegate","enablePipBackgroundRecoveryLifecycleSafety"};
+                             "enablePiPSkipControls","enablePipAutoStartReArm","enablePipDisabledBackgroundAudioFix"};
         for (unsigned i=0;i<sizeof(flags)/sizeof(*flags);i++)
             RKReplace(config,flags[i],"B16@0:8",(IMP)yesValue,NULL);
         RKReplace(config,"pictureInPictureDefaultOff","B16@0:8",(IMP)noValue,NULL);
@@ -604,13 +566,9 @@ __attribute__((constructor)) static void installReelKit(void) {
         RKReplace(object_getClass(objc_getClass("FNFExperimentSurfaceHelper")),
             "enablePiPRenderingFixForLoggingProvider:adminMc:","B32@0:8@16@24",(IMP)renderFix,NULL);
         Class pipCls=AVPictureInPictureController.class;
-        RKReplace(pipCls,"initWithPlayerLayer:","@24@0:8@16",(IMP)pipInitLayer,&oldPiPInitLayer);
-        RKReplace(pipCls,"initWithContentSource:","@24@0:8@16",(IMP)pipInitSource,&oldPiPInitSource);
         RKReplace(pipCls,"setCanStartPictureInPictureAutomaticallyFromInline:","v20@0:8B16",(IMP)onSetAutoStart,&oldSetAutoStart);
         Class pipMgr=objc_getClass("_TtC23FBVideoPictureInPicture30FBVideoPictureInPictureManager");
         RKReplace(pipMgr,"clearPiPCandidatePlayerIfMatches:","v24@0:8@16",(IMP)onClearCandidate,&oldClearCandidate);
-        RKReplace(pipMgr,"setPiPCandidatePlayer:eligible:reason:","v36@0:8@16B24@28",(IMP)onSetCandidate,&oldSetCandidate);
-        RKReplace(pipMgr,"setPiPCandidatePlayer:eligible:ownerSession:reason:","v44@0:8@16B24@28@36",(IMP)onSetCandidateOwner,&oldSetCandidateOwner);
         [NSNotificationCenter.defaultCenter addObserverForName:RSChanged object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *n){
             if (([n.object isEqual:@"cleanReels"] || [n.object isEqual:@"danmaku"]) && trackedOverlays) {
@@ -619,8 +577,11 @@ __attribute__((constructor)) static void installReelKit(void) {
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil
             queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
-            if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible() && trackedPiPs) {
-                for (AVPictureInPictureController *pip in trackedPiPs.allObjects) forceAutoStartOnController(pip);
+            if (RSOn(@"autoPiP") && !RSSplitIsActive() && RSIsReelsVisible()) {
+                NSHashTable *reg=pipRegistry();
+                NSArray<AVPictureInPictureController *> *list;
+                @synchronized(reg) { list=reg.allObjects; }
+                for (AVPictureInPictureController *pip in list) forceAutoStartOnController(pip);
             }
         }];
         Class player=objc_getClass("FBVideoHomeUnifiedPlayerViewController");
